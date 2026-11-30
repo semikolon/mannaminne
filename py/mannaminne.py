@@ -42,6 +42,10 @@ def _env_float(name: str, default: float, min_value: float = 0.1) -> float:
 EXPLICIT_EMBED_URL = os.environ.get("MANNAMINNE_EMBED_URL")
 Z4_EMBED_URL = os.environ.get("MANNAMINNE_Z4_EMBED_URL", "http://127.0.0.1:8081/v1/embeddings")
 DARWIN_EMBED_URL = os.environ.get("MANNAMINNE_DARWIN_EMBED_URL", "http://192.168.4.1:8080/v1/embeddings")
+#: A typed search goes to the Mac's embed-gateway first: it asks Darwin and, when Darwin has not answered in
+#: 300 ms, a hosted copy of the same model too (his word 2026-11-30; ~/.local/bin/embed-gateway). Only the
+#: query text: embedding the index never uses it. Empty turns it off.
+QUERY_EMBED_URL = os.environ.get("MANNAMINNE_QUERY_EMBED_URL", "http://127.0.0.1:8090/query/v1/embeddings")
 EMBED_URL = EXPLICIT_EMBED_URL or Z4_EMBED_URL
 EMBED_MODEL = os.environ.get("MANNAMINNE_EMBED_MODEL", "qwen3-embedding-4b")
 EMBED_DIM = _env_int("MANNAMINNE_EMBED_DIM", 1024)  # 8B native=4096; MRL-truncatable to 1024
@@ -2585,7 +2589,7 @@ def _embed_batch(texts, for_query=False):
         # must never pay Z4's probe timeout, so go Darwin-FIRST and give the Z4
         # fallback a ≤1s fast-fail. If Darwin is also unreachable the caller's
         # try/except degrades to keyword-only — never a multi-second hang.
-        candidates = [u for u in (DARWIN_EMBED_URL, Z4_EMBED_URL) if u]
+        candidates = list(dict.fromkeys(u for u in (QUERY_EMBED_URL, DARWIN_EMBED_URL, Z4_EMBED_URL) if u))
     else:
         # BATCH embed: prefer the Z4 tunnel when available (much faster). After a
         # Z4 failure a file-based cooldown skips re-probing it for Z4_COOLDOWN_SECS,
