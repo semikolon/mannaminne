@@ -242,12 +242,96 @@ class RankingAndEvalTests(unittest.TestCase):
 class SessionDiscoveryTests(unittest.TestCase):
     def setUp(self):
         self._old_env = os.environ.get("MANNAMINNE_SESSION_PATHS")
+        # Never the real Cursor archive on FERMI: each test names its own exports.
+        self._cursor = mock.patch.dict(os.environ, {"MANNAMINNE_CURSOR_GLOBS": ""})
+        self._cursor.start()
 
     def tearDown(self):
+        self._cursor.stop()
         if self._old_env is None:
             os.environ.pop("MANNAMINNE_SESSION_PATHS", None)
         else:
             os.environ["MANNAMINNE_SESSION_PATHS"] = self._old_env
+
+    # Shapes copied from real files on 2026-11-30: a claude-code-log v0.5.1 cache entry
+    # (~/.claude/projects/-Users-fredrikbranstrom-dotfiles/cache/, December 2025) and the
+    # head of a Cursor 1.2.1 markdown export (agent-loom/transcripts/, July 2025).
+    _CACHE = {
+        "_no_timestamp": [{"type": "summary", "summary": "Serena shims", "leafUuid": "x", "cwd": None}],
+        "2025-12-20T11:17:50.392Z": [{"type": "user", "timestamp": "2025-12-20T11:17:50.392Z",
+            "message": {"role": "user", "content": [{"citations": None, "type": "text",
+                "text": "Read up on the Claude Code shims pipeline - put a subagent on finding out all there is to know about it."}]}}],
+        "2025-12-20T11:17:58.665Z": [{"type": "assistant", "timestamp": "2025-12-20T11:17:58.665Z",
+            "message": {"role": "assistant", "content": [{"citations": None, "type": "text",
+                "text": "I see the error in the screenshot - \"The language server manager is not initialized\" during project activation."}]}}],
+        "2025-12-20T11:18:06.661Z": [{"type": "assistant", "timestamp": "2025-12-20T11:18:06.661Z",
+            "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Task",
+                "input": {"prompt": "tool input must not be indexed"}}]}}],
+    }
+    _CURSOR = ("# Create Norn HUD Electron + Capacitor skeleton\n"
+               "_Exported on 7/8/2025 at 01:13:46 GMT+2 from Cursor (1.2.1)_\n\n---\n\n"
+               "**User**\n\nCreate an Electron + Capacitor skeleton for the \u201cNorn HUD\u201d:\n\n"
+               "Vite + React + Tailwind; install shadcn/ui and Radix for a native-feel Card + Button,\n\n---\n\n"
+               "**Cursor**\n\nI'll create the Norn HUD skeleton with Electron and Capacitor.\n\n---\n")
+
+    def test_old_sessions_from_claude_code_log_cache_are_read_once(self):
+        import tempfile
+        sid = "40afeb02-2ba1-4c1e-9d3b-0a1b2c3d4e5f"
+        both = "11111111-2222-4333-8444-555555555555"
+        with tempfile.TemporaryDirectory() as live, tempfile.TemporaryDirectory() as arch:
+            for root in (live, arch):     # the live cache and its identical FERMI copy
+                c = Path(root) / "-Users-x-dotfiles" / "cache"
+                c.mkdir(parents=True)
+                (c / f"{sid}.json").write_text(json.dumps(self._CACHE), encoding="utf-8")
+                (c / f"{both}.json").write_text(json.dumps(self._CACHE), encoding="utf-8")
+                (c / "index.json").write_text(json.dumps({"sessions": {}}), encoding="utf-8")
+            self._write_session(live, "-Users-x-dotfiles", both, "the transcript wins")
+            os.environ["MANNAMINNE_SESSION_PATHS"] = f"{live}{os.pathsep}{arch}"
+            rows = list(m.discover_sessions())
+        by = {}
+        for r in rows:
+            by.setdefault(r[2], []).append(r)
+        self.assertEqual(set(by), {f"session:{sid}", f"session:{both}"})
+        text = " ".join(r[6] for r in by[f"session:{sid}"])
+        self.assertIn("user: Read up on the Claude Code shims pipeline", text)
+        self.assertIn("assistant: I see the error in the screenshot", text)
+        self.assertNotIn("tool input must not be indexed", text)
+        self.assertEqual(by[f"session:{sid}"][0][7], "2025-12-20")
+        self.assertEqual(by[f"session:{sid}"][0][4], "dotfiles")
+        self.assertIn("the transcript wins", " ".join(r[6] for r in by[f"session:{both}"]))
+
+    def test_a_title_only_live_file_does_not_hide_the_archive_copy(self):
+        # The desktop app appends title lines to transcripts; for a moved session that
+        # would leave a live file with no messages, which used to claim the session id.
+        import tempfile
+        with tempfile.TemporaryDirectory() as live, tempfile.TemporaryDirectory() as arch:
+            d = Path(live) / "proj-alpha"
+            d.mkdir()
+            (d / "moved-sid.jsonl").write_text(json.dumps(
+                {"type": "custom-title", "customTitle": "Renamed", "sessionId": "moved-sid"}) + "\n")
+            self._write_session(arch, "proj-alpha", "moved-sid", "needle in the archive copy")
+            os.environ["MANNAMINNE_SESSION_PATHS"] = f"{live}{os.pathsep}{arch}"
+            rows = list(m.discover_sessions())
+        self.assertIn("needle in the archive copy", " ".join(r[6] for r in rows))
+
+    def test_cursor_exports_read_as_sessions_once_per_text(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as live, tempfile.TemporaryDirectory() as cur:
+            for proj in ("agent-loom", "copy-of-agent-loom"):
+                d = Path(cur) / "exports" / proj
+                d.mkdir(parents=True)
+                (d / "cursor_create_norn_hud_electron_capacit.md").write_text(self._CURSOR, encoding="utf-8")
+            os.environ["MANNAMINNE_SESSION_PATHS"] = live
+            with mock.patch.dict(os.environ, {"MANNAMINNE_CURSOR_GLOBS": f"{cur}/exports/*/cursor_*.md"}):
+                rows = list(m.discover_sessions())
+        self.assertEqual(len({r[2] for r in rows}), 1)
+        r = rows[0]
+        self.assertTrue(r[2].startswith("session:cursor:"))
+        self.assertEqual((r[1], r[4], r[5], r[7]),
+                         ("session", "agent-loom", "Create Norn HUD Electron + Capacitor skeleton", "2025-07-08"))
+        self.assertIn("user: Create an Electron + Capacitor skeleton", r[6])
+        self.assertIn("assistant: I'll create the Norn HUD skeleton", r[6])
+        self.assertNotIn("**User**", r[6])
 
     @staticmethod
     def _write_session(root, projdir, sid, user_text):

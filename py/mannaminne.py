@@ -1240,8 +1240,12 @@ def discover_sessions():
     for base in paths:
         if not _volume_available(base):
             raise SourceUnavailable(f"session source volume unmounted: {base}")
+    cache_files = [f for base in paths for f in glob.glob(os.path.join(base, "*/cache/*.json"))
+                   if _UUID_STEM.match(Path(f).stem)]
+    cursor_files = _cursor_export_paths()
     _skip_if_unchanged("session", [f for base in paths
-                                   for f in glob.glob(os.path.join(base, "*/*.jsonl"))])
+                                   for f in glob.glob(os.path.join(base, "*/*.jsonl"))]
+                       + cache_files + cursor_files)
     seen_sids = set()
     for base in paths:
         for f in sorted(glob.glob(os.path.join(base, "*/*.jsonl"))):
@@ -1250,47 +1254,154 @@ def discover_sessions():
             sid = Path(f).stem
             if sid in seen_sids:   # same session in live + archive → index once (live wins)
                 continue
-            seen_sids.add(sid)
             if _unchanged("session", f, source_id=f"session:{sid}"):
+                seen_sids.add(sid)
                 continue
-            proj = Path(f).parent.name.rsplit("-", 1)[-1]
-            parts, created = [], ""
             try:
                 fh = open(f, encoding="utf-8", errors="replace")
             except Exception:
                 continue
             with fh:
-                for line in fh:
-                    try:
-                        o = json.loads(line)
-                    except Exception:
-                        continue
-                    if o.get("isCompactSummary"):
-                        continue
-                    typ = o.get("type")
-                    if typ not in ("user", "assistant"):
-                        continue
-                    if not created:
-                        created = (o.get("timestamp") or "")[:10]
-                    msg = o.get("message") or {}
-                    cont = msg.get("content")
-                    texts = []
-                    if isinstance(cont, str):
-                        texts = [cont]
-                    elif isinstance(cont, list):
-                        texts = [b.get("text", "") for b in cont
-                                 if isinstance(b, dict) and b.get("type") == "text"]
-                    for t in texts:
-                        if not t or len(t) > 12000:        # skip giant boilerplate dumps
-                            continue
-                        if any(mark in t for mark in _NOISE):
-                            continue
-                        parts.append(f"{typ}: {t}")
-            full = "\n".join(parts).strip()
-            if not full:
+                parts, created = _session_parts(_json_lines(fh))
+            if not parts:
+                # Claimed only when it holds messages: a live file with nothing but a title line
+                # (the desktop app renaming a moved session) must not hide the archive's copy.
                 continue
-            title = (parts[0][:80] if parts else sid)
-            yield from _rows("session", f"session:{sid}", proj, title, full, created)
+            seen_sids.add(sid)
+            proj = Path(f).parent.name.rsplit("-", 1)[-1]
+            yield from _rows("session", f"session:{sid}", proj, parts[0][:80], "\n".join(parts), created)
+    # Sessions from before 2026-01-09 whose .jsonl is gone survive as claude-code-log's per-session
+    # cache (`<project>/cache/<id>.json`: its own timestamp → entries map, entries shaped like
+    # transcript lines), in the live folder and its identical FERMI copy. Same source id as a
+    # transcript, so a session in both is read once, from the transcript.
+    for f in sorted(cache_files):
+        sid = Path(f).stem
+        if sid in seen_sids:
+            continue
+        if _unchanged("session", f, source_id=f"session:{sid}"):
+            seen_sids.add(sid)
+            continue
+        try:
+            d = json.load(open(f, encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        entries = [e for v in (d.values() if isinstance(d, dict) else [d])
+                   for e in (v if isinstance(v, list) else [v]) if isinstance(e, dict)]
+        entries.sort(key=lambda e: e.get("timestamp") or "")
+        parts, created = _session_parts(entries)
+        if not parts:
+            continue
+        seen_sids.add(sid)
+        proj = Path(f).parent.parent.name.rsplit("-", 1)[-1]
+        yield from _rows("session", f"session:{sid}", proj, parts[0][:80], "\n".join(parts), created)
+    # Cursor's agent chats (2025), exported as markdown, gathered in the FERMI cursor archive:
+    # sessions of the same kind as Claude Code's (his ruling 2026-11-30: "It's closer to CC
+    # sessions than normal older chat-sessions"). A chat is keyed on its text, so a second copy
+    # of the same export is read once.
+    seen_text = set()
+    for f in cursor_files:
+        try:
+            text = open(f, encoding="utf-8", errors="replace").read()
+        except Exception:
+            continue
+        key = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+        if key in seen_text:
+            continue
+        seen_text.add(key)
+        if _unchanged("session", f, source_id=f"session:cursor:{key}"):
+            continue
+        title, created, full = _cursor_export_text(text)
+        if not full:
+            continue
+        proj = Path(f).parent.name
+        yield from _rows("session", f"session:cursor:{key}", proj, title or Path(f).stem, full, created)
+
+
+_UUID_STEM = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _json_lines(fh):
+    """Each parseable JSON line of a transcript; a torn or foreign line is skipped."""
+    for line in fh:
+        try:
+            yield json.loads(line)
+        except Exception:
+            continue
+
+
+def _session_parts(entries):
+    """(texts as "user: …"/"assistant: …", first date) from transcript entries: human and
+    assistant natural language only, no tool calls, compaction summaries or boilerplate."""
+    parts, created = [], ""
+    for o in entries:
+        try:
+            if o.get("isCompactSummary"):
+                continue
+            typ = o.get("type")
+            if typ not in ("user", "assistant"):
+                continue
+            if not created:
+                created = (o.get("timestamp") or "")[:10]
+            cont = (o.get("message") or {}).get("content")
+        except AttributeError:
+            continue
+        texts = []
+        if isinstance(cont, str):
+            texts = [cont]
+        elif isinstance(cont, list):
+            texts = [b.get("text", "") for b in cont if isinstance(b, dict) and b.get("type") == "text"]
+        for t in texts:
+            if not t or len(t) > 12000:        # skip giant boilerplate dumps
+                continue
+            if any(mark in t for mark in _NOISE):
+                continue
+            parts.append(f"{typ}: {t}")
+    return parts, created
+
+
+_CURSOR_ARCHIVE = "/Volumes/FERMI/MacMini-archives additions/cursor-sessions-archive"
+
+
+def _cursor_export_paths():
+    """Cursor chat exports (`cursor_*.md`), one copy of each, gathered on 2026-11-30 from the
+    projects' `transcripts/` folders (whose git history keeps the originals) and the old
+    MacBook's Dropbox copy into `<archive>/exports/<project>/`. Override with
+    MANNAMINNE_CURSOR_GLOBS (os.pathsep-separated). An unmounted volume raises
+    SourceUnavailable, so the index is not pruned while FERMI is unplugged."""
+    default = os.path.join(_CURSOR_ARCHIVE, "exports/*/cursor_*.md")
+    out = []
+    for pat in os.environ.get("MANNAMINNE_CURSOR_GLOBS", default).split(os.pathsep):
+        if not pat.strip():
+            continue
+        if not _volume_available(pat):
+            raise SourceUnavailable(f"cursor export volume unmounted: {pat}")
+        out.extend(sorted(glob.glob(pat)))
+    return out
+
+
+_CURSOR_EXPORTED = re.compile(r"_Exported on (\d{1,2})/(\d{1,2})/(\d{4})")
+
+
+def _cursor_export_text(text):
+    """(title, YYYY-MM-DD, "user: …\\nassistant: …") from a Cursor markdown export, whose turns
+    are headed **User** and **Cursor** between --- rules."""
+    title = ""
+    m = re.search(r"^# (.+)$", text, re.M)
+    if m:
+        title = m.group(1).strip()
+    created = ""
+    d = _CURSOR_EXPORTED.search(text)
+    if d:
+        created = f"{d.group(3)}-{int(d.group(1)):02d}-{int(d.group(2)):02d}"
+    parts = []
+    for block in re.split(r"^\*\*(User|Cursor)\*\*\s*$", text, flags=re.M)[1:]:
+        parts.append(block)
+    turns = []
+    for who, body in zip(parts[0::2], parts[1::2]):
+        body = re.sub(r"\n-{3,}\s*$", "", body.strip()).strip()
+        if body:
+            turns.append(f"{'user' if who == 'User' else 'assistant'}: {body}")
+    return title, created, "\n".join(turns)
 
 #: Lines a user turn can carry that are not Fredrik speaking: a side session's
 #: hand-back, a skill's body loaded into the turn, a hook's verification report.
