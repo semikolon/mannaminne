@@ -144,24 +144,37 @@ def chunk(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP,
         i += step
         idx += 1
 
-#: Lines in a prompt that are not his words: a quoted line of Claude's reply he is answering (`> …`),
-#: the app's reply marker, and an attached file's path.
-_SAID_QUOTE = re.compile(r"^\s*>")
-_SAID_MARKER = re.compile(r"^\s*<!--\s*reply[^>]*-->\s*$")
+#: What a prompt holds that he did not type: the app's marker for the message he answers or attaches
+#: (`<!-- reply 2 -->`, `<!-- attach -->`), and an attached file's path.
+_SAID_MARKER = re.compile(r"<!--\s*(?:reply|attach)\b[^>]*-->")
 _SAID_ATTACHMENT = re.compile(r'@"[^"]+"')
 SAID_MIN_PARAGRAPH = 200
+
+def _his_words(text: str) -> str:
+    """His message without what he did not type (2026-12-11): the lines it quotes from the message he
+    answers (lines starting with `>`, outside code fences, where `>` can be a shell prompt he pasted),
+    the app's reply and attach markers, and attached file paths. In one 18-day session 37 of the 131 KB
+    of what he sent was quoted from Claude. The title of a `said` row is taken from this text too, so a
+    hit never shows Claude's words as his."""
+    out, fence = [], False
+    for line in text.splitlines():
+        line = _SAID_ATTACHMENT.sub("", _SAID_MARKER.sub("", line))
+        st = line.lstrip()
+        if st.startswith("```"):
+            fence = not fence
+        if not fence and st.startswith(">"):
+            continue
+        out.append(line)
+    return re.sub(r"\n\s*\n(\s*\n)+", "\n\n", "\n".join(out)).strip()
 
 def chunk_said(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP,
                max_chunks: int = MAX_CHUNKS):
     """His prompt cut at his own paragraphs (2026-10-25). Fixed 750-character windows cut a prompt
     mid-word and mixed its topics, so a one-line request inside a long message barely moved the
     window's vector: a search for his walkthrough requests found about half of them in its top 20.
-    Quoted lines of Claude's reply, the reply markers and attached file paths are dropped, since
-    they are not what he said. Paragraphs shorter than SAID_MIN_PARAGRAPH join the next one; a
-    paragraph longer than `size` falls back to the window chunker."""
-    lines = [_SAID_ATTACHMENT.sub("", ln) for ln in text.splitlines()
-             if not _SAID_QUOTE.match(ln) and not _SAID_MARKER.match(ln)]
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", "\n".join(lines)) if p.strip()]
+    What he did not type is dropped first (_his_words). Paragraphs shorter than SAID_MIN_PARAGRAPH
+    join the next one; a paragraph longer than `size` falls back to the window chunker."""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", _his_words(text)) if p.strip()]
     pieces, buf = [], ""
     for p in paragraphs:
         if buf and len(buf) + len(p) + 2 > size:
@@ -1108,6 +1121,8 @@ def _skip_if_unchanged(kind, paths):
     to completion (so a mid-run failure re-ingests next time, never falsely skips)."""
     paths = list(paths)
     fp = _fingerprint_paths(paths)
+    if kind in _READER_VERSION:
+        fp = f"{fp}:r{_READER_VERSION[kind]}"
     if paths and _load_fingerprints().get(kind) == fp:
         raise SourceUnchanged(kind)
     _PENDING_FINGERPRINTS[kind] = fp
@@ -1127,7 +1142,16 @@ def _skip_if_unchanged(kind, paths):
 #: fails for any reason the kind is dropped from the prune entirely — the index
 #: is never at risk from a failure in the optimisation.
 _FILE_FP_DIR = os.path.join(os.path.dirname(_FINGERPRINT_FILE), "file-fingerprints")
+#: A kind's reader version, part of its fingerprints: raised when the reader takes something
+#: different from a file that has not changed, so every file of the kind is read once more
+#: (2026-12-11, `session` and `said`: messages sent while the assistant worked, his reply messages,
+#: quotes and Fyr's own prompts; without it the per-file skip would never revisit those files).
+_READER_VERSION = {"session": 2, "said": 2}
 _PENDING_FILE_FPS: dict = {}
+#: Sources a partial run read whole (2026-12-11): their rows not emitted this run are pruned even
+#: though the kind as a whole is not, so a session read again with fewer messages of his does not
+#: keep its old pieces while the archive disk is away.
+_READ_SOURCES: dict = {}
 _CARRIED_SOURCES: dict = {}
 _CARRIED_PROJECTS: dict = {}
 
@@ -1152,10 +1176,16 @@ def _load_file_fps(kind):
 
 def _save_file_fps(kind):
     """Persist the pending per-file map — called by cmd_ingest only after the kind
-    ingests to completion, so a mid-run failure re-ingests rather than falsely skips."""
+    ingests to completion, so a mid-run failure re-ingests rather than falsely skips.
+    A partial run (a disk away) keeps the old fingerprints of the files it could not
+    see; a file marked None (read but not used, _keep_unread) is dropped, so it is
+    read again next run."""
     fps = _PENDING_FILE_FPS.get(kind)
     if not fps:
         return
+    if kind in _PARTIAL_KINDS:
+        fps = {**_load_file_fps(kind), **fps}
+    fps = {k: v for k, v in fps.items() if v is not None}
     try:
         os.makedirs(_FILE_FP_DIR, exist_ok=True)
         path = os.path.join(_FILE_FP_DIR, f"{kind}.json")
@@ -1179,6 +1209,8 @@ def _unchanged(kind, path, source_id=None, project=None, _fps_cache={}):
     if kind not in _fps_cache:
         _fps_cache[kind] = _load_file_fps(kind)
     fp = _path_fp(path)
+    if fp is not None and kind in _READER_VERSION:
+        fp = f"{fp}:r{_READER_VERSION[kind]}"
     pending = _PENDING_FILE_FPS.setdefault(kind, {})
     if fp is not None:
         pending[str(path)] = fp
@@ -1233,20 +1265,42 @@ def _session_paths():
             if p.strip()]
 
 
+def _readable_session_roots(kind):
+    """(the transcript roots that can be read now, whether one is away). A root on an unplugged
+    disk is left out and `kind` is marked partial, so its rows are kept, not pruned (only a
+    session read whole loses the pieces it no longer has, _READ_SOURCES), while the
+    sessions on the disks that are here are still read: until 2026-12-11 an unplugged archive
+    disk stopped every session and every prompt of his from being indexed. With every root away
+    the kind is skipped."""
+    roots = _session_paths()
+    here = [p for p in roots if _volume_available(p)]
+    if not here:
+        raise SourceUnavailable(f"session source volume unmounted: {', '.join(roots)}")
+    away = len(here) < len(roots)
+    if away:
+        _PARTIAL_KINDS.add(kind)
+        print(f"  {kind}: {len(roots) - len(here)} transcript root(s) on an unplugged disk; read the "
+              "rest, pruning only within the sessions read", file=sys.stderr, flush=True)
+    return here, away
+
+
 def discover_sessions():
     """CC transcripts, noise-filtered: keep human + assistant natural-language
     text; drop tool calls, injected CLAUDE.md, system reminders, huge boilerplate.
-    Scans live + FERMI-archive roots (see _session_paths). If a configured
-    external root's volume is unmounted, raises SourceUnavailable so ingest skips
-    sessions WITHOUT pruning the index (the volume is temporarily gone, not the
-    data)."""
-    paths = _session_paths()
-    for base in paths:
-        if not _volume_available(base):
-            raise SourceUnavailable(f"session source volume unmounted: {base}")
-    cache_files = [f for base in paths for f in glob.glob(os.path.join(base, "*/cache/*.json"))
-                   if _UUID_STEM.match(Path(f).stem)]
-    cursor_files = _cursor_export_paths()
+    Scans live + FERMI-archive roots (see _session_paths). A root on an unplugged
+    disk is left out and nothing is pruned (_readable_session_roots); with every root
+    away, raises SourceUnavailable. While a disk is away the claude-code-log caches and
+    Cursor exports are not read either: a cache could stand in for a transcript that
+    is only on the absent disk, under the same source id."""
+    paths, away = _readable_session_roots("session")
+    cache_files = [] if away else [
+        f for base in paths for f in glob.glob(os.path.join(base, "*/cache/*.json"))
+        if _UUID_STEM.match(Path(f).stem)]
+    try:
+        cursor_files = [] if away else _cursor_export_paths()
+    except SourceUnavailable:
+        _PARTIAL_KINDS.add("session")
+        cursor_files = []
     _skip_if_unchanged("session", [f for base in paths
                                    for f in glob.glob(os.path.join(base, "*/*.jsonl"))]
                        + cache_files + cursor_files)
@@ -1272,6 +1326,7 @@ def discover_sessions():
                 # (the desktop app renaming a moved session) must not hide the archive's copy.
                 continue
             seen_sids.add(sid)
+            _READ_SOURCES.setdefault("session", set()).add(f"session:{sid}")
             proj = Path(f).parent.name.rsplit("-", 1)[-1]
             yield from _rows("session", f"session:{sid}", proj, parts[0][:80], "\n".join(parts), created)
     # Sessions from before 2026-01-09 whose .jsonl is gone survive as claude-code-log's per-session
@@ -1339,6 +1394,12 @@ def _session_parts(entries):
     parts, created = [], ""
     for o in entries:
         try:
+            if o.get("type") == "attachment":
+                # A message he sent while the assistant worked (2026-12-11); other attachments
+                # are the app's context.
+                o = _unqueue(o)
+                if o.get("type") != "user" or (o.get("origin") or {}).get("kind") != "human":
+                    continue
             if o.get("isCompactSummary"):
                 continue
             typ = o.get("type")
@@ -1412,6 +1473,292 @@ def _cursor_export_text(text):
 _NOT_HIS = ("Another Claude session sent a message", "Base directory for this skill",
             "# Specification Verification", "<side-sessions-event>", "[Request interrupted")
 
+# Who typed a user line (2026-12-11, the rules of ccdistill's `_typed_text`). Claude Code marks
+# what he typed with `origin: {"kind": "human"}` and other kinds on notifications and other
+# sessions' messages (seen from late November 2026); `turnOrigin` names timers and the app's own
+# prompts (`host_synthetic`, e.g. "Try again"); `isMeta` marks skill bodies, pings and image notes;
+# an `entrypoint` starting `sdk` marks a program's session (an agent another app starts, `claude -p`). A line
+# that carries none of these is judged by how it begins.
+_NOT_HUMAN_TURN = {"scheduled", "task_notification", "peer", "host_synthetic"}
+_NOT_HIS_LEAD = _NOT_HIS + (
+    "[keepwarm ping]", "[self-scheduled", "[own follow-up", "[continue", "[Image: ",
+    "<cross-session-message", "<agent-message", "<task-notification", "<scheduled-task",
+    "<system-reminder>", "<local-command", "Caveat: The messages below were generated",
+    "(Re-invocation of", "This session is being continued")
+_APP_BLOCK_LEAD = ("<system-reminder>", "[Image: ")   # blocks the app adds inside a typed message
+_SYSREM_SPAN = re.compile(r"<system-reminder>.*?(?:</system-reminder>|\Z)", re.S)
+_LOCAL_SPAN = re.compile(r"<local-command-(stdout|stderr|caveat)>.*?(?:</local-command-\1>|\Z)", re.S)
+_BASH_OUT = re.compile(r"<bash-(stdout|stderr)>.*?(?:</bash-\1>|\Z)", re.S)
+_BASH_IN = re.compile(r"<bash-input>(.*?)</bash-input>", re.S)
+_CMD_NAME = re.compile(r"<command-name>\s*(.*?)\s*</command-name>", re.S)
+_CMD_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+_BARE_COMMAND = re.compile(r"^/[\w:.-]+$")      # a slash command with no words of his after it
+
+
+def _unqueue(o):
+    """A message he sent while the assistant worked is stored as an attachment of type
+    `queued_command`, not as a user line: 121 of the 344 messages he typed in one 18-day session of
+    December 2026, in neither `session` nor `said` until 2026-12-11. Returned as the user line it
+    stands for, its origin kept (an old record without one is his when its mode is `prompt`, a
+    notification otherwise); any other line unchanged."""
+    if o.get("type") != "attachment":
+        return o
+    a = o.get("attachment") or {}
+    if a.get("type") != "queued_command" or not a.get("prompt"):
+        return o
+    org = a.get("origin")
+    if not isinstance(org, dict):
+        org = {"kind": "human" if a.get("commandMode") == "prompt" else a.get("commandMode") or "queued"}
+    return {"type": "user", "message": {"role": "user", "content": a["prompt"]}, "origin": org,
+            "isMeta": a.get("isMeta"), **{k: o.get(k) for k in ("timestamp", "uuid", "isSidechain")}}
+
+
+def _unwrap_typed(s):
+    """A typed text without the app's wrappers: its reminders and command output gone, a slash
+    command as `/name args`, a shell command typed into the app as `! command`."""
+    s = _LOCAL_SPAN.sub("", _SYSREM_SPAN.sub("", s))
+    if "<command-name>" in s:
+        name, args = _CMD_NAME.search(s), _CMD_ARGS.search(s)
+        s = ((name.group(1) if name else "") + " " + (args.group(1).strip() if args else "")).strip()
+    if "<bash-input>" in s:
+        s = _BASH_IN.sub(lambda mt: "! " + mt.group(1).strip(), _BASH_OUT.sub("", s))
+    return s.strip()
+
+
+def _typed_by_him(o):
+    """The texts he typed in one transcript line, quotes still in; [] for a line he did not type
+    (a tool's result, a skill's body, a timer's prompt, a notification, another session's message,
+    a program's prompt). Until 2026-12-11 `said` dropped every message that began with `<`, which
+    took every reply of his that opens with the app's `<!-- reply N -->` marker (97 of the 344 he
+    typed in one session), and a reminder the app put in the same text took his words with it."""
+    o = _unqueue(o)
+    if o.get("type") != "user" or o.get("isSidechain") or o.get("isCompactSummary"):
+        return []
+    if str(o.get("entrypoint") or "").startswith("sdk"):
+        return []
+    org = o.get("origin")
+    known = isinstance(org, dict)
+    if known and org.get("kind") != "human":
+        return []
+    if not known and (o.get("isMeta") or o.get("turnOrigin") in _NOT_HUMAN_TURN):
+        return []
+    msg = o.get("message") or {}
+    if msg.get("role", "user") != "user":
+        return []
+    cont = msg.get("content")
+    if isinstance(cont, str):
+        texts = [cont]
+    elif isinstance(cont, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in cont):
+            return []
+        texts = [b.get("text") or "" for b in cont if isinstance(b, dict) and b.get("type") == "text"]
+    else:
+        return []
+    out = []
+    for t in texts:
+        s = t.strip()
+        if not s or s.startswith(_APP_BLOCK_LEAD) or (not known and s.startswith(_NOT_HIS_LEAD)):
+            continue
+        s = _unwrap_typed(s)
+        if not s or _BARE_COMMAND.match(s):
+            continue
+        # Lines from before the origin marks: what still opens with a tag, or carries injected
+        # instructions or a hand-back, is the harness's.
+        if not known and (s.startswith("<") or any(mk in s for mk in _NOISE)
+                          or any(mk in s for mk in _NOT_HIS)):
+            continue
+        out.append(s)
+    return out
+
+
+# --- Fyr's chat -------------------------------------------------------------
+# Claude Code's folder for sessions started in ~/.fyr holds the chat of Fyr, his assistant, run by
+# its sidecar through the Agent SDK, whose Claude Code (2.1.74) marks no line with who started it.
+# Told apart from Fyr's code (2026-12-11), three kinds of prompt arrive there:
+# - what Fyr writes itself: the heartbeat (sidecar/src/heartbeat-change.ts), its keepwarm line, the
+#   March heartbeat "Review my current tasks" (src-tauri/src/heartbeat.rs) and the line that taught
+#   it his name (session.ts): _FYR_OWN;
+# - what a Claude Code session typed into the chat window through the app's test port, to try a
+#   change (a question to see what the chat knows of him, a trial that replayed his March questions):
+#   the window gets it as it gets his typing, and only the sending session's own transcript shows
+#   it, as a tool call carrying the words: _session_sent;
+# - what he typed, with what Fyr adds for the model taken off (session.ts send, later.ts withKept).
+_FYR_FOLDER = re.sub(r"[/.]", "-", os.path.join(HOME, ".fyr"))
+_FYR_OWN = re.compile(r"^(?:\[keepwarm ping\]|It is \w+, \d{1,2} \w+ \d{4}, \d{2}:\d{2} where he is\."
+                      r"|Heartbeat[.:]|Review my current tasks\. Check for:|Remember: My name is )")
+_FYR_ADDED = (re.compile(r"\A\[Since your last turn, without you: .*?\]\n\n", re.S),
+              re.compile(r"\n\n\[Kept for later, \d+ in all\..*\Z", re.S),
+              re.compile(r"\n\n\[Bifogade bilder — läs med Read-verktyget:\].*\Z", re.S))
+#: A session's tool call that typed a message is written before the message reaches Fyr: 2 to 218
+#: seconds before, for the 57 such messages of November and December 2026 (a trial's loop typed
+#: one question after another for five minutes). A call after the message is a session quoting him
+#: (a report of his read back 71 seconds after he sent it), and one ten minutes before was code that
+#: defines a button's label ("Visa ändå", which he pressed); neither counts.
+_SENT_BEFORE, _SENT_AFTER = 300, 0
+_SENT_RULES = 2        # raised when _session_sent changes, so every message is judged again
+
+
+def _fyr_his(text):
+    """His message in Fyr's chat without what Fyr adds to it for the model; None for a prompt
+    Fyr wrote itself."""
+    if _FYR_OWN.match(text):
+        return None
+    for rx in _FYR_ADDED:
+        text = rx.sub("", text)
+    return text.strip() or None
+
+
+def _epoch(stamp):
+    import datetime as _dt
+    try:
+        return _dt.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _strings(x):
+    """Every string inside a tool call's input."""
+    if isinstance(x, str):
+        yield x
+    elif isinstance(x, dict):
+        for v in x.values():
+            yield from _strings(v)
+    elif isinstance(x, list):
+        for v in x:
+            yield from _strings(v)
+
+
+def _sent_key(text):
+    """The words a session's tool call carries when it typed `text`: the first line, cut before a
+    quote or a backslash (JSON escapes those) and at 60 characters."""
+    first = re.split(r'["\\]', text.strip().split("\n", 1)[0], maxsplit=1)[0].strip()
+    return first[:60]
+
+
+def _session_sent(cands, roots, skip_folder):
+    """Which of `cands` ({id: (text, epoch seconds)}) a Claude Code session typed: those whose words
+    stand in a tool call of another transcript made in the _SENT_BEFORE seconds before the message
+    reached Fyr. A short message (under 12 characters, "Hej") counts only when
+    the call carries it as a whole quoted string. Only transcripts written since the earliest such
+    window are searched. rg lists the files, then each file's matching lines are read one at a
+    time: on 2026-12-11 a first version of this search that kept rg's whole output in memory grew
+    to 19.6 GB, filled the disk with swap and restarted the Mac. Raises when a search fails, so the
+    caller keeps the old rows rather than guessing."""
+    keys = {}
+    for cid, (text, when) in cands.items():
+        k = _sent_key(text)
+        if len(k) >= 2:
+            keys.setdefault(k, []).append((cid, when))
+    if not keys:
+        return set()
+    lo = min(when for owners in keys.values() for _, when in owners) - _SENT_BEFORE
+    files = []
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            if os.path.basename(dirpath) == skip_folder:
+                dirnames[:] = []
+                continue
+            for fn in filenames:
+                if fn.endswith(".jsonl"):
+                    p = os.path.join(dirpath, fn)
+                    try:
+                        if os.stat(p).st_mtime >= lo:
+                            files.append(p)
+                    except OSError:
+                        pass
+    import tempfile
+    escaped = {k: json.dumps(k)[1:-1] for k in keys}       # the same words, non-ASCII escaped
+    patterns = set()
+    for k in keys:
+        for w in {k, escaped[k]}:
+            # A short key is searched only as a quoted string ('Hej', \"Hej\" inside JSON), or
+            # every transcript would match it.
+            patterns |= {w} if len(k) >= 12 else {f"'{w}'", f'\\"{w}\\"', f"`{w}`"}
+    sent = set()
+    with tempfile.TemporaryDirectory() as d:
+        pats = os.path.join(d, "keys.txt")
+        Path(pats).write_text("\n".join(patterns) + "\n", encoding="utf-8")
+        matched = []
+        for i in range(0, len(files), 400):
+            r = subprocess.run(["rg", "-F", "-l", "-f", pats, "--", *files[i:i + 400]],
+                               capture_output=True, text=True)
+            if r.returncode not in (0, 1):
+                raise RuntimeError(f"rg failed ({r.returncode}): {r.stderr.strip()[:300]}")
+            matched += [ln for ln in r.stdout.splitlines() if ln]
+        for path in matched:
+            with subprocess.Popen(["rg", "-F", "--no-filename", "-f", pats, "--", path],
+                                  stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as p:
+                lines = list(_sent_lines(p.stdout, keys, escaped))
+            if p.returncode not in (0, 1):
+                raise RuntimeError(f"rg failed reading {path}")
+            for when, val_keys in lines:
+                for k in val_keys:
+                    for cid, sent_at in keys[k]:
+                        if sent_at - _SENT_BEFORE <= when <= sent_at + _SENT_AFTER:
+                            sent.add(cid)
+    return sent
+
+
+def _sent_lines(stream, keys, escaped):
+    """(time, keys its tool calls carry) for each assistant line of a transcript stream that
+    carries one, read one line at a time."""
+    for line in stream or ():
+        if '"tool_use"' not in line:
+            continue
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        when = _epoch(o.get("timestamp")) if o.get("type") == "assistant" else None
+        if when is None:
+            continue
+        found = set()
+        for blk in (o.get("message") or {}).get("content") or []:
+            if not (isinstance(blk, dict) and blk.get("type") == "tool_use"):
+                continue
+            for val in _strings(blk.get("input")):
+                for k in keys:
+                    if k not in val and escaped[k] not in val:
+                        continue
+                    if len(k) < 12 and not re.search(r"([\"'`])" + re.escape(k) + r"\1", val):
+                        continue
+                    found.add(k)
+        if found:
+            yield when, found
+
+
+def _fyr_verdicts_path():
+    return os.path.join(os.path.dirname(_FINGERPRINT_FILE), "fyr-chat-senders.json")
+
+
+def _load_fyr_verdicts():
+    """{session/line id: True when a session typed it} for the Fyr chat messages judged so far. A
+    message does not change once written, so each is judged once."""
+    try:
+        with open(_fyr_verdicts_path()) as fh:
+            d = json.load(fh)
+        return d["verdicts"] if d.get("rules") == _SENT_RULES else {}
+    except Exception:
+        return {}
+
+
+def _save_fyr_verdicts(verdicts):
+    path = _fyr_verdicts_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(f"{path}.tmp", "w") as fh:
+            json.dump({"rules": _SENT_RULES, "verdicts": verdicts}, fh)
+        os.replace(f"{path}.tmp", path)
+    except Exception:
+        pass
+
+
+def _keep_unread(kind, path, source_id):
+    """A file read but not used this run: its rows are kept, and it is read again next run."""
+    _PENDING_FILE_FPS.setdefault(kind, {})[str(path)] = None
+    _CARRIED_SOURCES.setdefault(kind, set()).add(source_id)
+    _READ_SOURCES.get(kind, set()).discard(source_id)
+
 
 #: Claude Code's own record of what he typed: one line per prompt with its text, project,
 #: time and, from late 2025, its session. The transcripts before about January 2026 are gone
@@ -1426,8 +1773,9 @@ def _said_from_history(seen_sids, path=None):
     """`said` rows for sessions whose transcript no longer exists, from the prompt history.
     A session that still has a transcript is skipped, since the transcript holds everything.
     Lines without a session (the oldest) are grouped per project and day. Pasted text is left
-    out: it is what he pasted, not what he wrote. Slash commands and terminal output pasted
-    into the prompt (it carries escape codes) are left out, as the transcripts leave them out."""
+    out: it is what he pasted, not what he wrote. A slash command is kept only with the words he
+    typed after it, and terminal output pasted into the prompt (it carries escape codes) is left
+    out, as the transcripts are read (_typed_by_him)."""
     # Read at call time, so a test (or another machine) can point it elsewhere.
     path = path or os.environ.get("MANNAMINNE_PROMPT_HISTORY", PROMPT_HISTORY)
     try:
@@ -1442,7 +1790,7 @@ def _said_from_history(seen_sids, path=None):
             except Exception:
                 continue
             t = _PASTED.sub("", o.get("display") or "").strip()
-            if (not t or t.startswith(("/", "<")) or "\x1b" in t or len(t) > 12000
+            if (not t or t.startswith("<") or _BARE_COMMAND.match(t) or "\x1b" in t
                     or any(m in t for m in _NOISE) or any(m in t for m in _NOT_HIS)):
                 continue
             ts = o.get("timestamp") or 0
@@ -1454,13 +1802,7 @@ def _said_from_history(seen_sids, path=None):
                 continue
             groups.setdefault(sid, (proj, []))[1].append((day, t))
     for sid, (proj, items) in groups.items():
-        source_id, k = f"said:{sid}", 0
-        for day, t in items:
-            title = t[:80].replace("\x00", "")
-            for _, ch in chunk_said(t):
-                ch = ch.replace("\x00", "")
-                yield (f"{source_id}#{k}", "said", source_id, k, proj, title, ch, day, day, h(ch))
-                k += 1
+        yield from _said_rows(f"said:{sid}", proj, items)
 
 
 def discover_said():
@@ -1468,16 +1810,13 @@ def discover_said():
     (built 2026-10-18, so a session can look up what he said about a thing before
     predicting what he would say). The `session` kind holds the same words mixed
     with the assistant's; this kind holds his alone, so a search can be scoped to
-    his voice. Same roots, same noise filters as discover_sessions, plus the
-    turn-shaped texts that sit in a user turn without being his (`_NOT_HIS`,
-    and anything opening with `<`, which is a tool wrapper or an injected
-    reminder). source_id is one per session file, so the per-file skip's carry
-    keeps every message of an unchanged file; chunk_idx runs over the messages."""
-    paths = _session_paths()
-    for base in paths:
-        if not _volume_available(base):
-            raise SourceUnavailable(f"session source volume unmounted: {base}")
-    seen_sids = set()
+    his voice. Same roots as discover_sessions. source_id is one per session file, so the per-file skip's carry
+    keeps every message of an unchanged file; chunk_idx runs over the messages.
+    Who typed a line is judged by _typed_by_him (messages sent while the assistant
+    worked included, 2026-12-11), what he quoted is left out by _his_words, and
+    Fyr's chat keeps only his messages (_fyr_said_rows)."""
+    paths, away = _readable_session_roots("said")
+    seen_sids, fyr = set(), []
     for base in paths:
         for f in sorted(glob.glob(os.path.join(base, "*/*.jsonl"))):
             if "subagent" in f:
@@ -1485,49 +1824,103 @@ def discover_said():
             sid = Path(f).stem
             if sid in seen_sids:
                 continue
-            seen_sids.add(sid)
             source_id = f"said:{sid}"
             if _unchanged("said", f, source_id=source_id):
+                seen_sids.add(sid)
                 continue
+            msgs, talk = _said_messages(f)
+            if not talk:
+                # A live file with no turns (the app renaming a moved session) leaves the session
+                # to the archive's copy, as discover_sessions does.
+                continue
+            seen_sids.add(sid)
+            _READ_SOURCES.setdefault("said", set()).add(source_id)
             proj = Path(f).parent.name.rsplit("-", 1)[-1]
+            if Path(f).parent.name == _FYR_FOLDER:
+                fyr.append((f, sid, proj, msgs))
+            else:
+                yield from _said_rows(source_id, proj, msgs)
+    yield from _fyr_said_rows(fyr, paths, away)
+    # The prompt history fills in sessions whose transcript is gone; with a disk away it cannot
+    # tell those from sessions that are only on that disk, whose rows it would overwrite.
+    if not away:
+        yield from _said_from_history(seen_sids)
+
+
+def _said_messages(path):
+    """([(day, text, line id, epoch seconds)] for each text he typed in a transcript, in order;
+    whether the file holds any turn at all)."""
+    out, talk = [], False
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+    except Exception:
+        return out, talk
+    with fh:
+        for n, line in enumerate(fh):
             try:
-                fh = open(f, encoding="utf-8", errors="replace")
+                o = json.loads(line)
             except Exception:
                 continue
-            k = 0
-            with fh:
-                for line in fh:
-                    try:
-                        o = json.loads(line)
-                    except Exception:
-                        continue
-                    if o.get("type") != "user" or o.get("isCompactSummary") or o.get("isMeta"):
-                        continue
-                    msg = o.get("message") or {}
-                    if msg.get("role", "user") != "user":
-                        continue
-                    cont = msg.get("content")
-                    if isinstance(cont, str):
-                        texts = [cont]
-                    elif isinstance(cont, list):
-                        texts = [b.get("text", "") for b in cont
-                                 if isinstance(b, dict) and b.get("type") == "text"]
-                    else:
-                        continue
-                    created = (o.get("timestamp") or "")[:10]
-                    for t in texts:
-                        t = t.strip()
-                        if not t or len(t) > 12000 or t.startswith("<"):
-                            continue
-                        if any(mark in t for mark in _NOISE) or any(mark in t for mark in _NOT_HIS):
-                            continue
-                        title = t[:80].replace("\x00", "")
-                        for _, ch in chunk_said(t):
-                            ch = ch.replace("\x00", "")
-                            yield (f"{source_id}#{k}", "said", source_id, k, proj,
-                                   title, ch, created, created, h(ch))
-                            k += 1
-    yield from _said_from_history(seen_sids)
+            if not isinstance(o, dict):
+                continue
+            talk = talk or o.get("type") in ("user", "assistant", "attachment")
+            texts = _typed_by_him(o)
+            stamp = o.get("timestamp") or ""
+            for i, t in enumerate(texts):
+                out.append((stamp[:10], t, f"{o.get('uuid') or n}.{i}", _epoch(stamp)))
+    return out, talk
+
+
+def _said_rows(source_id, proj, msgs):
+    """`said` rows for one session's messages, chunk_idx running over all of them."""
+    k = 0
+    for created, t, *_ in msgs:
+        words = _his_words(t)
+        if not words or len(words) > 12000:        # mostly pasted material
+            continue
+        title = words[:80].replace("\x00", "")
+        for _, ch in chunk_said(words):
+            ch = ch.replace("\x00", "")
+            yield (f"{source_id}#{k}", "said", source_id, k, proj, title, ch, created, created, h(ch))
+            k += 1
+
+
+def _fyr_said_rows(files, roots, away=False):
+    """`said` rows for Fyr's chat sessions: his messages only. Fyr's own prompts are left out by
+    their shape, and a message a Claude Code session typed into the window by _session_sent,
+    judged once per message (_load_fyr_verdicts). When that search fails the sessions keep their
+    old rows and are read again next run. With a disk away (`away`) the session that typed a
+    message can be on it, so the verdicts are used for this run's rows but not kept, and the
+    files are read again next run."""
+    verdicts = _load_fyr_verdicts()
+    pending = {}
+    for _, sid, _, msgs in files:
+        for _, t, lid, when in msgs:
+            words = _fyr_his(t)
+            cid = f"{sid}/{lid}"
+            if words is not None and cid not in verdicts and when is not None:
+                pending[cid] = (_his_words(words), when)
+    failed = False
+    if pending:
+        try:
+            sent = _session_sent(pending, roots, _FYR_FOLDER)
+            verdicts.update({cid: cid in sent for cid in pending})
+            if not away:
+                _save_fyr_verdicts(verdicts)
+        except Exception as e:
+            failed = True
+            print(f"  said: could not tell Fyr chat messages a session typed from his ({e}); "
+                  "those sessions keep their rows and are read again next run", file=sys.stderr, flush=True)
+    for f, sid, proj, msgs in files:
+        source_id = f"said:{sid}"
+        if failed and any(f"{sid}/{lid}" in pending for _, _, lid, _ in msgs):
+            _keep_unread("said", f, source_id)
+            continue
+        if away and any(f"{sid}/{lid}" in pending for _, _, lid, _ in msgs):
+            _PENDING_FILE_FPS.setdefault("said", {})[str(f)] = None
+        his = [(day, words, lid, when) for day, t, lid, when in msgs
+               if (words := _fyr_his(t)) is not None and not verdicts.get(f"{sid}/{lid}", False)]
+        yield from _said_rows(source_id, proj, his)
 
 
 # --- email (mbox: Gmail Takeout + curated subsets) --------------------------
@@ -2392,9 +2785,6 @@ def cmd_ingest(args):
             print(f"  {kind}: unchanged on disk — skipped (no re-ingest)", flush=True)
             continue
         completed_kinds.append(kind)
-        if kind in _PENDING_FINGERPRINTS:          # persist only after full success
-            _save_fingerprint(kind, _PENDING_FINGERPRINTS[kind])
-        _save_file_fps(kind)                       # same rule for the per-file map
         skipped = len(_CARRIED_SOURCES.get(kind, ())) + len(_CARRIED_PROJECTS.get(kind, ()))
         if skipped:
             print(f"  {kind}: {skipped} unchanged source(s) skipped (per-file)", flush=True)
@@ -2470,8 +2860,24 @@ def cmd_ingest(args):
                         "AND NOT EXISTS (SELECT 1 FROM _seen s WHERE s.id = chunks.id)",
                         (code_kinds, processed_projects))
             pruned += cur.rowcount
+        # A partial kind prunes nothing as a kind, but a source it read whole this run is complete:
+        # its rows not emitted are gone from that source (a session read again with fewer pieces).
+        for k in completed_kinds:
+            read = sorted(_READ_SOURCES.get(k, ()))
+            if k in _PARTIAL_KINDS and k not in carry_failed and read:
+                cur.execute("DELETE FROM chunks WHERE source_kind = %s AND source_id = ANY(%s) "
+                            "AND NOT EXISTS (SELECT 1 FROM _seen s WHERE s.id = chunks.id)", (k, read))
+                pruned += cur.rowcount
         cur.execute("DROP TABLE _seen"); conn.commit()
         print(f"  pruned {pruned} orphaned chunks", flush=True)
+    # Fingerprints are saved only now, after the prune (2026-12-11): saved when a kind completed,
+    # a run stopped before the prune left a re-read file marked unchanged while its old pieces
+    # were never removed, and the next runs carried them on. Stopped anywhere, a run now reads
+    # its files again next time.
+    for kind in completed_kinds:
+        if kind in _PENDING_FINGERPRINTS:
+            _save_fingerprint(kind, _PENDING_FINGERPRINTS[kind])
+        _save_file_fps(kind)
     print(f"ingest done: {total} chunks. (full-text search is live now.)", flush=True)
 
 def _upsert(cur, rows):
