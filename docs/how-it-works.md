@@ -40,21 +40,19 @@ had started pieces mid-word and mixed the quote into the vector). A chunk too de
 truncated and retried rather than dropped, and a batch that fails is split until the one bad
 item is isolated.
 
-**Who typed a line (2026-12-11).** `said` is where an agent looks up my own words before quoting
-or predicting me, so it must hold everything I typed and nothing I did not. Claude Code marks most
-of this on each transcript line: `origin.kind` says who started a turn (`human`, a background
-task, another session), `turnOrigin` names timers and the app's own prompts ("Try again"),
-`isMeta` marks skill bodies and pings, and an `entrypoint` starting `sdk` marks a program's session.
-A line with none of these, from older transcripts, is judged by how it begins. Three things were
-missed until that day:
+**Who typed a line.** `said` is where an agent looks up my own words before quoting or predicting
+me, so it must hold everything I typed and nothing I did not. Claude Code marks most of this on
+each transcript line: `origin.kind` says who started a turn (`human`, a background task, another
+session), `turnOrigin` names timers and the app's own prompts ("Try again"), `isMeta` marks skill
+bodies and pings, and an `entrypoint` starting `sdk` marks a program's session. A line with none of
+these, from older transcripts, is judged by how it begins. Three cases need more than the marks:
 
-- A message sent while the assistant is working is stored as an attachment (`queued_command`),
-  not as a user line. In one 18-day session that was 121 of the 344 messages I typed; neither
-  `said` nor `session` read them.
-- Every message that began with `<` was dropped as a tool wrapper, and a reply in the desktop app
-  begins with its `<!-- reply N -->` marker: another 97 in that session. Lines I quote from the
-  answer (`>`, outside code fences) and the reply and attach markers are now left out before the
-  row's title is taken, so a hit never shows Claude's words as mine.
+- A message sent while the assistant is working is stored as an attachment (`queued_command`), not
+  as a user line: 121 of the 344 messages I typed in one 18-day session.
+- A reply in the desktop app begins with its `<!-- reply N -->` marker, and the lines I quote from
+  the answer start with `>` (outside code fences). Both are left out before the row's title is
+  taken, so a hit never shows Claude's words as mine; a reader that dropped every message beginning
+  with `<` had lost 97 replies in that session.
 - The chat of Fyr, my assistant, runs Claude Code through the Agent SDK, whose transcripts carry
   none of the marks. Fyr writes some prompts itself (a heartbeat, its keepwarm line), which are
   told by their shape. A coding session testing the app types into the chat window through a test
@@ -62,6 +60,9 @@ missed until that day:
   words, made in the five minutes before the message arrived (57 such messages measured 2 to 218
   seconds apart). Each message is judged once and the verdict kept; while the archive disk is
   away the verdicts are not kept, since the session that typed a message can be on it.
+
+A session's `session` rows hold the whole session, cut like any text; a limit of 400 pieces a
+source kept only the first 270,000 or so characters of 85 of the 884 sessions it covered.
 
 A reader that changes what it takes from a file that has not changed raises its version
 (`_READER_VERSION`), which is part of each file's fingerprint, so every file of the kind is read
@@ -102,10 +103,9 @@ scope has no embeddings yet, the search says how much.
   a skipped file counts as seen, a source on an unplugged disk raises an error instead of looking
   empty, and mail is never deleted. Claude Code's transcripts live on two roots, the live folder
   and an archive disk; with the archive unplugged the live sessions are still read, and only a
-  session read whole loses the pieces it no longer has (2026-12-11; before, an unplugged archive
-  stopped all session indexing). A live file with no turns, left when the app renames a moved
+  session read whole loses the pieces it no longer has. A live file with no turns, left when the app renames a moved
   session, leaves that session to the archive's copy.
-- **Gone means gone from the copy that is kept, and only where one is declared** (2026-10-21).
+- **Gone means gone from the copy that is kept, and only where one is declared**.
   Screenshots are deleted from Photos to free iCloud while their originals and Photos records stay
   on VOLTA (`.osxphotos_export.db`), so a screenshot that has left the library is read from VOLTA
   with the same id and text, and FERMI or VOLTA being away skips the kind for the night. This is
@@ -137,7 +137,7 @@ scope has no embeddings yet, the search says how much.
   one, and `mannaminne eval` exists for that.
 
 
-## Search speed on a corpus larger than memory (2026-10-16)
+## Search speed on a corpus larger than memory
 
 By October 2026 the database had grown to about 27 GB on a server with 15 GB of memory, so a search
 often read from disk, and the same query could take one second or nine. Measured that evening:

@@ -32,7 +32,7 @@ claim that something is new, was never tried, or does not exist.
 | `aichat` | ChatGPT and Claude conversation exports |
 | `note` | Simplenote |
 | `doc` | Markdown and text documents in project folders and notes |
-| `session` | Claude Code transcripts, with tool output and injected instructions filtered out |
+| `session` | Claude Code transcripts, each session whole, with tool output and injected instructions filtered out |
 | `said` | only what I typed into Claude Code, from the transcripts and, where a transcript is gone, from Claude Code's prompt history: messages sent while the assistant was working included, and without the lines I quote from the answer I reply to. Left out: notifications, other sessions' messages, briefs one session writes for another, programs' prompts, and in the chat of Fyr, my assistant, the prompts Fyr writes itself and the test messages a coding session types into its window |
 | `ruby` | what I said to Ruby, my voice assistant, and what she answered, one source per conversation thread, from January 2026 |
 | `code` | source files from about forty repositories, chunked along the syntax tree |
