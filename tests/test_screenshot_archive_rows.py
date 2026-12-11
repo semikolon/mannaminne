@@ -67,6 +67,8 @@ def archive(tmp_path, monkeypatch):
     monkeypatch.setattr(mm, "_VOLTA_ORIG_CACHE", None)
     monkeypatch.setattr(mm, "_OCR_CACHE", ocr)
     monkeypatch.setattr(mm, "_FERMI_SS", str(fermi))
+    # The library path too, or the tests fail whenever the real FERMI is unplugged (2026-12-11).
+    monkeypatch.setattr(mm, "_FERMI_PHOTOLIB", str(tmp_path / "Photos Library.photoslibrary"))
     monkeypatch.delenv("MANNAMINNE_SS_LIMIT", raising=False)
     return shots
 
