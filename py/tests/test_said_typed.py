@@ -233,6 +233,17 @@ class HisWordsInADesktopSession(Isolated):
         self.assertNotIn("task-notification", text)
 
 
+class ALongSessionIsCutWhole(Isolated):
+    def test_the_end_of_a_long_session_is_in_its_rows(self):
+        turns = [{**REPLY_LINE, "uuid": f"cc000000-0000-4000-8000-{i:012d}",
+                  "message": {"role": "user", "content": f"message {i}: " + "word " * 1000}} for i in range(70)]
+        turns[-1] = {**turns[-1], "message": {"role": "user", "content": "the last thing he said"}}
+        write(self.root / "-Users-someone-Projects-app" / "11111111-1111-4111-8111-111111111111.jsonl", turns)
+        rows = list(m.discover_sessions())
+        self.assertGreater(len(rows), m.MAX_CHUNKS)
+        self.assertIn("the last thing he said", rows[-1][6])
+
+
 @unittest.skipUnless(shutil.which("rg"), "rg is needed to search the transcripts")
 class FyrsChat(Isolated):
     def setUp(self):

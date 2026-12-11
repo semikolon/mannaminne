@@ -71,6 +71,10 @@ CHUNK_SIZE = _env_int("MANNAMINNE_CHUNK_SIZE", 750)          # chars (~250 token
 CHUNK_OVERLAP = _env_int("MANNAMINNE_CHUNK_OVERLAP", 80)     # keeps boundary needles visible
 MAX_CHUNKS = _env_int("MANNAMINNE_MAX_CHUNKS", 400)          # per non-doc source object
 MAX_DOC_CHUNKS = _env_int("MANNAMINNE_MAX_DOC_CHUNKS", 1200)
+#: A session is cut whole (2026-12-11): at MAX_CHUNKS a session's rows held only its first ~270,000
+#: characters, so 85 of 884 indexed sessions could not be searched past that point. The largest on the
+#: live disk then was 1.2 M characters, about 1,800 pieces; this bound only stops a runaway.
+MAX_SESSION_CHUNKS = _env_int("MANNAMINNE_MAX_SESSION_CHUNKS", 20000)
 SEARCH_KEYWORD_LIMIT = _env_int("MANNAMINNE_SEARCH_KEYWORD_LIMIT", 80)
 SEARCH_SEMANTIC_LIMIT = _env_int("MANNAMINNE_SEARCH_SEMANTIC_LIMIT", 80)
 SEARCH_EXACT_MAX_TERMS = _env_int("MANNAMINNE_SEARCH_EXACT_MAX_TERMS", 5)
@@ -1146,7 +1150,7 @@ _FILE_FP_DIR = os.path.join(os.path.dirname(_FINGERPRINT_FILE), "file-fingerprin
 #: different from a file that has not changed, so every file of the kind is read once more
 #: (2026-12-11, `session` and `said`: messages sent while the assistant worked, his reply messages,
 #: quotes and Fyr's own prompts; without it the per-file skip would never revisit those files).
-_READER_VERSION = {"session": 2, "said": 2}
+_READER_VERSION = {"session": 3, "said": 2}   # session 3: cut whole (MAX_SESSION_CHUNKS)
 _PENDING_FILE_FPS: dict = {}
 #: Sources a partial run read whole (2026-12-11): their rows not emitted this run are pruned even
 #: though the kind as a whole is not, so a session read again with fewer messages of his does not
@@ -1328,7 +1332,7 @@ def discover_sessions():
             seen_sids.add(sid)
             _READ_SOURCES.setdefault("session", set()).add(f"session:{sid}")
             proj = Path(f).parent.name.rsplit("-", 1)[-1]
-            yield from _rows("session", f"session:{sid}", proj, parts[0][:80], "\n".join(parts), created)
+            yield from _rows("session", f"session:{sid}", proj, parts[0][:80], "\n".join(parts), created, chunker=_session_chunks)
     # Sessions from before 2026-01-09 whose .jsonl is gone survive as claude-code-log's per-session
     # cache (`<project>/cache/<id>.json`: its own timestamp → entries map, entries shaped like
     # transcript lines), in the live folder and its identical FERMI copy. Same source id as a
@@ -1352,7 +1356,7 @@ def discover_sessions():
             continue
         seen_sids.add(sid)
         proj = Path(f).parent.parent.name.rsplit("-", 1)[-1]
-        yield from _rows("session", f"session:{sid}", proj, parts[0][:80], "\n".join(parts), created)
+        yield from _rows("session", f"session:{sid}", proj, parts[0][:80], "\n".join(parts), created, chunker=_session_chunks)
     # Cursor's agent chats (2025), exported as markdown, gathered in the FERMI cursor archive:
     # sessions of the same kind as Claude Code's (his ruling 2026-11-30: "It's closer to CC
     # sessions than normal older chat-sessions"). A chat is keyed on its text, so a second copy
@@ -1373,7 +1377,11 @@ def discover_sessions():
         if not full:
             continue
         proj = Path(f).parent.name
-        yield from _rows("session", f"session:cursor:{key}", proj, title or Path(f).stem, full, created)
+        yield from _rows("session", f"session:cursor:{key}", proj, title or Path(f).stem, full, created, chunker=_session_chunks)
+
+
+def _session_chunks(text):
+    return chunk(text, max_chunks=MAX_SESSION_CHUNKS)
 
 
 _UUID_STEM = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
