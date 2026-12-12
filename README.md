@@ -49,7 +49,7 @@ it was about 2.35 million chunks, four fifths of them mail.
 
 ## How it works
 
-- **Ingest** runs every night. It reads each source, cuts the text into passages of about a
+- **Ingest** runs every night, and for notes and documents five times during the day. It reads each source, cuts the text into passages of about a
   paragraph, and stores them in one Postgres table. Only what changed since the last run is read
   again, and code is cut along functions and classes rather than at a fixed length.
 - **Embed** turns each passage into a vector on a GPU in a home server. Nothing is sent to a
