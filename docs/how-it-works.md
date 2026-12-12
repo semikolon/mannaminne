@@ -97,7 +97,8 @@ scope has no embeddings yet, the search says how much.
   documents that lie beside it. Searched as one question, a text of 21 short lines brought up broad overview pages and
   put the document that mattered 22nd; searched line by line, the same document was first for one of the lines. The
   statements are embedded four at a time and looked up in parallel, about 3 seconds for 21 lines, and `--within` holds
-  it to a time limit: they are taken spread over the text, and the answer says how many were reached.
+  it to a time limit: they are taken spread over the text, and the answer says how many were reached. With `"may_leave": true` and `MANNAMINNE_SPARE_EMBED_URL` set, its statements are embedded there, so that a
+  long text does not hold the embedder a search is waiting for.
 - **Postgres instead of a separate vector database.** The first version, a small Rust tool from
   March 2026 (`src/`), kept its index in memory and embedded only the first 800 or so characters
   of each item. The rebuild on Postgres in June gave full coverage, one store for both kinds of

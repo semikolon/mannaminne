@@ -4,13 +4,16 @@ A search takes one question. A text being written makes many statements, and the
 them is lost when the text is searched as one question: on the case this was built for (2026-12-12), a comparison of 21
 short lines, the missing document came 22nd for the whole text and first or second when its lines were searched one by one.
 
-`mannaminne beside` reads {"pieces": [...], "projects": [...]} on stdin and prints one JSON object:
+`mannaminne beside` reads {"pieces": [...], "projects": [...], "may_leave": false} on stdin and prints one JSON object:
 
   {"asked": 21, "answered": 21, "hits": [{"piece": 0, "docs": [["doc:proj:docs/a.md", 0.61], ...]}, ...]}
 
 Each piece is embedded and its nearest passages found; a document stands once per piece, at its best passage. With
 `--within SECONDS` it answers with the pieces it reached. They are taken spread over the text, so what is left out
 when time runs short is every other line and never the second half. `answered` says how many were reached.
+
+`may_leave` says that the pieces may be embedded outside the house (a text that is published anyway). They then go to
+`MANNAMINNE_SPARE_EMBED_URL` where one is set, many at once, and leave the search's own embedder free.
 """
 from __future__ import annotations
 
@@ -37,9 +40,19 @@ def documents(rows) -> list:
     return [[d, s] for d, s in best.items()]
 
 
-def beside(pieces, projects=None, within=None, embed=None, connect=None) -> dict:
+def beside(pieces, projects=None, within=None, embed=None, connect=None, may_leave=False) -> dict:
     import mannaminne as m
-    embed = embed or (lambda texts, left: m._embed_batch([m._embed_query_text(t) for t in texts], for_query=True, within=left))
+    spare = may_leave and m.SPARE_EMBED_URL and not m.EXPLICIT_EMBED_URL
+
+    def elsewhere(texts, left):
+        try:
+            return m._post_embed(m.SPARE_EMBED_URL, [m._embed_query_text(t) for t in texts], min(10.0, left or 10.0))
+        except Exception:                               # nobody there: the ordinary way
+            return ordinary(texts, left)
+
+    ordinary = embed or (lambda texts, left: m._embed_batch([m._embed_query_text(t) for t in texts], for_query=True, within=left))
+    embed = elsewhere if spare else ordinary
+    size = 4 * m.EMBED_BATCH_SIZE if spare else m.EMBED_BATCH_SIZE
     connect = connect or m.load_conn
     deadline = None if within is None else time.monotonic() + within
     scope, params = " AND source_kind='doc'", []
@@ -71,10 +84,10 @@ def beside(pieces, projects=None, within=None, embed=None, connect=None) -> dict
     order, waiting, hits = spread(len(pieces)), [], []
     pool, embedder = ThreadPoolExecutor(CONNECTIONS), ThreadPoolExecutor(1)
     try:
-        for k in range(0, len(order), m.EMBED_BATCH_SIZE):
+        for k in range(0, len(order), size):
             if deadline is not None and left() < 0.3:
                 break
-            batch = order[k:k + m.EMBED_BATCH_SIZE]
+            batch = order[k:k + size]
             # waited for and never longer than is left: a busy embedder is tried at several addresses in turn
             vecs = embedder.submit(embed, [pieces[i] for i in batch], left()).result(timeout=left())
             waiting += [pool.submit(nearest, i, m._vec(v)) for i, v in zip(batch, vecs)]
@@ -93,6 +106,6 @@ def beside(pieces, projects=None, within=None, embed=None, connect=None) -> dict
 
 def main(within=None) -> None:
     ask = json.load(sys.stdin)
-    print(json.dumps(beside(ask["pieces"], ask.get("projects"), within), ensure_ascii=False), flush=True)
+    print(json.dumps(beside(ask["pieces"], ask.get("projects"), within, may_leave=bool(ask.get("may_leave"))), ensure_ascii=False), flush=True)
     sys.stderr.flush()
     os._exit(0)                      # a thread still waiting for the embedder would keep the process, and who waits for it

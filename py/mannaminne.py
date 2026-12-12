@@ -46,6 +46,9 @@ DARWIN_EMBED_URL = os.environ.get("MANNAMINNE_DARWIN_EMBED_URL", "http://192.168
 #: 300 ms, a hosted copy of the same model too (his word 2026-11-30; ~/.local/bin/embed-gateway). Only the
 #: query text: embedding the index never uses it. Empty turns it off.
 QUERY_EMBED_URL = os.environ.get("MANNAMINNE_QUERY_EMBED_URL", "http://127.0.0.1:8090/query/v1/embeddings")
+#: Work that does not have to wait in the search's line, for texts whose sender says they may leave the house
+#: (`beside` with "may_leave": true). Empty turns it off, and such texts then go the ordinary way.
+SPARE_EMBED_URL = os.environ.get("MANNAMINNE_SPARE_EMBED_URL", "")
 EMBED_URL = EXPLICIT_EMBED_URL or Z4_EMBED_URL
 EMBED_MODEL = os.environ.get("MANNAMINNE_EMBED_MODEL", "qwen3-embedding-4b")
 EMBED_DIM = _env_int("MANNAMINNE_EMBED_DIM", 1024)  # 8B native=4096; MRL-truncatable to 1024

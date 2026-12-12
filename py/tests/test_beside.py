@@ -76,3 +76,20 @@ def test_no_embedder_is_an_empty_answer_and_not_a_crash(monkeypatch):
         raise RuntimeError("all embedding endpoints failed")
     out = beside.beside(["x"], ["p"], embed=down, connect=lambda: Conn(ROWS))
     assert out == {"asked": 1, "answered": 0, "hits": []}
+
+
+def test_only_a_text_that_may_leave_goes_to_the_spare_embedder(monkeypatch):
+    asked = []
+    monkeypatch.setattr(m, "SPARE_EMBED_URL", "http://spare")
+    monkeypatch.setattr(m, "EXPLICIT_EMBED_URL", None)
+    monkeypatch.setattr(m, "_post_embed", lambda url, texts, timeout: asked.append((url, len(texts))) or [1] * len(texts))
+    run(monkeypatch, ["x"] * 20, {"x": 2})
+    assert asked == []
+    assert run(monkeypatch, ["x"] * 20, {"x": 2}, may_leave=True)["answered"] == 20
+    assert asked == [("http://spare", 16), ("http://spare", 4)]
+
+
+def test_a_spare_embedder_that_is_down_leaves_the_ordinary_way(monkeypatch):
+    monkeypatch.setattr(m, "SPARE_EMBED_URL", "http://127.0.0.1:9/none")
+    monkeypatch.setattr(m, "EXPLICIT_EMBED_URL", None)
+    assert run(monkeypatch, ["one", "two"], {"one": 1, "two": 2}, may_leave=True)["answered"] == 2
