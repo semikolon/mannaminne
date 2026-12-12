@@ -163,11 +163,12 @@ class WordIndex(unittest.TestCase):
 
     def test_the_live_copy_finds_what_the_corpus_holds(self):
         """Against the real index, where there is one: Swedish and English, and fast."""
-        if wi.why_not() is not None:
+        live = Path.home() / ".local/share/mannaminne/words.db"      # read only: the tests' own index lies elsewhere
+        if wi.why_not(live) is not None:
             self.skipTest("no usable index on this machine")
         for terms in (["deliberus", "argument"], ["hyra", "kontrakt"]):
             started = time.time()
-            self.assertGreater(len(wi.search(terms, True, 20)), 0, terms)
+            self.assertGreater(len(wi.search(terms, True, 20, path=live)), 0, terms)
             self.assertLess(time.time() - started, 3.0)
 
 
