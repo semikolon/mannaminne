@@ -165,6 +165,9 @@ class FakeCursor:
     def executemany(self, sql, rows):
         self.upserted.extend(rows)
 
+    def fetchall(self):
+        return []
+
     def copy(self, sql):
         return FakeCopy(self.copied)
 

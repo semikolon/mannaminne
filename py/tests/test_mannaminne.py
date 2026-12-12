@@ -645,6 +645,7 @@ class IngestPruneSafetyTests(unittest.TestCase):
             rowcount = 0
             def execute(self, sql, params=None): recorded.append((sql, params))
             def executemany(self, sql, rows): recorded.append((sql, list(rows)))
+            def fetchall(self): return []
             def copy(self, _sql): return FakeCopy()
 
         class FakeConn:
@@ -782,6 +783,7 @@ class SourceFingerprintTests(unittest.TestCase):
             rowcount = 0
             def execute(self, sql, params=None): recorded.append((sql, params))
             def executemany(self, sql, rows): recorded.append((sql, list(rows)))
+            def fetchall(self): return []
             def copy(self, _sql): return FakeCopy()
 
         class FakeConn:
@@ -912,6 +914,7 @@ class PartialKindPruneSafetyTests(unittest.TestCase):
             rowcount = 0
             def execute(self, sql, params=None): recorded.append((sql, params))
             def executemany(self, sql, rows): recorded.append((sql, list(rows)))
+            def fetchall(self): return []
             def copy(self, _sql): return FakeCopy()
 
         class FakeConn:

@@ -72,8 +72,11 @@ class EmbedScope(unittest.TestCase):
                   if s.startswith("SELECT count(*) FROM chunks c WHERE c.embedding IS NULL")]
         selects = [(s, p) for s, p in conn.cur.calls if s.startswith("SELECT c.id,c.text")]
         self.assertEqual(len(counts), 1)
-        self.assertEqual(len(selects), 1)
+        self.assertEqual(len(selects), 2)      # pieces without a vector, then those whose text changed
+        self.assertIn("FROM embed_stale", selects[1][0])
         scope = "c.project = ANY(%s) AND c.source_kind = ANY(%s)"
+        self.assertIn(scope, selects[1][0])
+        self.assertEqual(selects[1][0].count("%s"), len(selects[1][1]))
         self.assertIn(scope, counts[0][0])
         self.assertEqual(list(counts[0][1]), [["deliberus"], ["doc"]])
         sql, params = selects[0]

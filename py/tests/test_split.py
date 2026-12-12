@@ -108,8 +108,8 @@ class FakeConn:
 class TheSqlMatchesTheSplitTable(unittest.TestCase):
     def test_upsert_names_the_split_tables_key(self):
         cur = FakeCursor()
-        m._upsert(cur, [])
-        self.assertIn("ON CONFLICT (id, source_kind)", cur.sql[0][0])
+        m._upsert(cur, [("doc:x#0", "doc", "doc:x", 0, "p", "T", "text", "", "", "h")])
+        self.assertIn("ON CONFLICT (id, source_kind)", cur.sql[1][0])
 
     def test_vector_search_orders_by_the_indexed_expression_and_excludes_mail(self):
         conn = FakeConn()

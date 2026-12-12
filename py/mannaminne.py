@@ -2781,8 +2781,6 @@ ALL = {"messenger": discover_messenger, "aichat": discover_aichat,
 def cmd_ingest(args):
     conn = load_conn()
     cur = conn.cursor()
-    # Migrate pre-existing DBs to the created/updated split (idempotent).
-    cur.execute("ALTER TABLE chunks ADD COLUMN IF NOT EXISTS updated TEXT"); conn.commit()
     kinds = args.sources or list(ALL)
     seen, total, completed_kinds = [], 0, []
     for kind in kinds:
@@ -2897,23 +2895,39 @@ def cmd_ingest(args):
         _save_file_fps(kind)
     print(f"ingest done: {total} chunks. (full-text search is live now.)", flush=True)
 
+#: Pieces whose text changed while they had a vector. The old vector stays until the new one is
+#: made, so an edited note is found by meaning all along; embed takes these after the pieces that
+#: have none. Dropping the old vector at once left a day's edits out of search by meaning until the
+#: night, which the notes' five daily rereads would have made the normal state of every edited note.
+_STALE_TABLE = "CREATE TABLE IF NOT EXISTS embed_stale (id text PRIMARY KEY)"
+
+
 def _upsert(cur, rows):
-    # Upsert; if the chunk text changed (hash differs) reset its embedding so it re-embeds. A row
-    # already stored with the same text and fields is left untouched: rewriting it would add a new
-    # row version and new entries in every index, the vector index included.
-    cur.executemany(
-        """INSERT INTO chunks (id,source_kind,source_id,chunk_idx,project,title,text,created,updated,content_hash)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-           ON CONFLICT (id, source_kind) DO UPDATE SET
-             text=EXCLUDED.text, title=EXCLUDED.title, project=EXCLUDED.project,
-             created=EXCLUDED.created, updated=EXCLUDED.updated,
-             embedding = CASE WHEN chunks.content_hash <> EXCLUDED.content_hash
-                              THEN NULL ELSE chunks.embedding END,
-             content_hash=EXCLUDED.content_hash
-           WHERE (chunks.content_hash, chunks.title, chunks.project, chunks.created, chunks.updated)
-             IS DISTINCT FROM (EXCLUDED.content_hash, EXCLUDED.title, EXCLUDED.project,
-                               EXCLUDED.created, EXCLUDED.updated)""",
-        rows)
+    """Write the rows that differ from what is stored, and only those. Rewriting an identical row
+    adds a new row version and new entries in every index, the vector index included, with cold
+    pages read from Darwin's disk (500 rows took over 30 seconds). A changed text keeps its old
+    vector and is listed in embed_stale for a new one."""
+    if not rows:
+        return
+    cur.execute("SELECT id, content_hash, title, project, created, updated, embedding IS NOT NULL "
+                "FROM chunks WHERE source_kind = ANY(%s) AND id = ANY(%s)",
+                (sorted({r[1] for r in rows}), [r[0] for r in rows]))
+    have = {r[0]: tuple(r[1:]) for r in cur.fetchall()}
+    changed = [r for r in rows if r[0] not in have
+               or have[r[0]][:5] != (r[9], r[5], r[4], r[7], r[8])]
+    stale = [r[0] for r in changed if r[0] in have and have[r[0]][5] and have[r[0]][0] != r[9]]
+    if changed:
+        cur.executemany(
+            """INSERT INTO chunks (id,source_kind,source_id,chunk_idx,project,title,text,created,updated,content_hash)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               ON CONFLICT (id, source_kind) DO UPDATE SET
+                 text=EXCLUDED.text, title=EXCLUDED.title, project=EXCLUDED.project,
+                 created=EXCLUDED.created, updated=EXCLUDED.updated,
+                 content_hash=EXCLUDED.content_hash""",
+            changed)
+    if stale:
+        cur.execute(_STALE_TABLE)
+        cur.execute("INSERT INTO embed_stale (id) SELECT unnest(%s::text[]) ON CONFLICT DO NOTHING", (stale,))
 
 # --- embed ------------------------------------------------------------------
 
@@ -3330,8 +3344,12 @@ def cmd_embed(args):
     scope_sql, scope_params = _embed_scope(getattr(args, "project", None) if args else None,
                                            getattr(args, "kind", None) if args else None,
                                            getattr(args, "sender", None) if args else None)
+    cur.execute(_STALE_TABLE); conn.commit()
     cur.execute("SELECT count(*) FROM chunks c WHERE c.embedding IS NULL" + scope_sql, scope_params)
     pending = cur.fetchone()[0]
+    cur.execute("SELECT count(*) FROM embed_stale s JOIN chunks c ON c.id = s.id "
+                "WHERE c.embedding IS NOT NULL" + scope_sql, scope_params)
+    pending += cur.fetchone()[0]
     max_total = getattr(args, "limit", 0) if args else 0
     print(f"embedding: {pending} chunks pending" + (f" in scope {scope_params}" if scope_params else ""), flush=True)
     idle_rounds = 0
@@ -3345,10 +3363,18 @@ def cmd_embed(args):
                 break
             select_limit = min(select_limit, remaining)
         # Skip, don't sort. Ordering still queues the junk; filtering never does.
-        cur.execute("""SELECT c.id,c.text FROM chunks c
+        cur.execute("""SELECT c.id,c.text,c.content_hash FROM chunks c
                        WHERE c.embedding IS NULL""" + scope_sql + " AND " + EMBED_TAKES_SQL + """
                        LIMIT %s""", (*scope_params, list(EMBED_SKIP_CLASSES), select_limit))
-        rows = cur.fetchall()
+        found = cur.fetchall()
+        if len(found) < select_limit:
+            # Then the pieces whose text changed since their vector was made.
+            cur.execute("""SELECT c.id,c.text,c.content_hash FROM embed_stale s JOIN chunks c ON c.id = s.id
+                           WHERE c.embedding IS NOT NULL""" + scope_sql + " AND " + EMBED_TAKES_SQL + """
+                           LIMIT %s""", (*scope_params, list(EMBED_SKIP_CLASSES), select_limit - len(found)))
+            found = found + cur.fetchall()
+        rows = [(cid, text) for cid, text, _ in found]
+        hashes = {cid: hsh for cid, _, hsh in found}
         conn.commit()  # close the read transaction before slow network embedding work
         if not rows:
             break
@@ -3367,8 +3393,12 @@ def cmd_embed(args):
         wrote = len(results)
         if results:                                   # bulk write: psycopg3 pipelines executemany,
             cur.executemany(                          # ~one round-trip vs 2000 (the real bottleneck)
-                "UPDATE chunks SET embedding=%s::vector WHERE id=%s",
-                [(_vec(emb), cid) for cid, emb in results])
+                # Only while the text is still the one embedded: a reread may have changed it since.
+                "UPDATE chunks SET embedding=%s::vector WHERE id=%s AND content_hash=%s",
+                [(_vec(emb), cid, hashes[cid]) for cid, emb in results])
+            cur.executemany(
+                "DELETE FROM embed_stale s USING chunks c WHERE s.id=%s AND c.id=s.id AND c.content_hash=%s",
+                [(cid, hashes[cid]) for cid, _ in results])
         conn.commit()
         done += wrote
         if wrote:
@@ -3393,6 +3423,8 @@ def cmd_embed(args):
                 break
             print(f"  no progress ({reason}) — backing off 30s", flush=True)
             time.sleep(30)
+    cur.execute("DELETE FROM embed_stale s WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.id = s.id)")
+    conn.commit()
     # build HNSW once vectors exist (idempotent)
     cur.execute("SELECT count(*) FROM chunks WHERE embedding IS NOT NULL")
     if cur.fetchone()[0] > 0:

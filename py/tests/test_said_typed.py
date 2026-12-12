@@ -346,6 +346,7 @@ class ADiskAway(Isolated):
             rowcount = 0
             def execute(self, sql, params=None): recorded.append((sql, params))
             def executemany(self, sql, rows): pass
+            def fetchall(self): return []
             def copy(self, _sql):
                 class C:
                     def __enter__(s): return s
@@ -381,6 +382,7 @@ class ADiskAway(Isolated):
                 if isinstance(sql, str) and sql.startswith("DELETE"):
                     raise Stopped()
             def executemany(self, sql, rows): pass
+            def fetchall(self): return []
             def copy(self, _sql):
                 class C:
                     def __enter__(s): return s
@@ -428,32 +430,70 @@ class NotesWithADiskAway(Isolated):
         self.assertEqual(m._READ_SOURCES["doc"], {"doc:app:app/docs/a.md"})
 
 
-class UnchangedPiecesAreNotRewritten(unittest.TestCase):
-    def test_only_a_changed_piece_is_written_and_loses_its_embedding(self):
+class WritingAndEmbeddingPieces(unittest.TestCase):
+    """Against the real Postgres, in temporary tables named like the real ones: they come first in
+    the session's search path, so nothing reaches the index, and they go with the connection."""
+
+    def setUp(self):
         try:
-            conn = m.load_conn()
+            self.conn = m.load_conn()
         except BaseException as e:
             self.skipTest(f"index unreachable: {e}")
-        try:
-            cur = conn.cursor()
-            # A temporary table named like the real one, so nothing reaches the index.
-            cur.execute("CREATE TEMP TABLE chunks (id text, source_kind text, source_id text, chunk_idx int, "
-                        "project text, title text, text text, created text, updated text, content_hash text, "
-                        "embedding text, PRIMARY KEY (id, source_kind))")
-            row = lambda i, text: (f"doc:x#{i}", "doc", "doc:x", i, "p", "T", text, "2026-12-12", "2026-12-12", m.h(text))
-            m._upsert(cur, [row(0, "same"), row(1, "old")])
-            cur.execute("UPDATE chunks SET embedding = 'v'")
-            cur.execute("SELECT id, ctid::text FROM chunks ORDER BY id")
-            before = dict(cur.fetchall())
-            m._upsert(cur, [row(0, "same"), row(1, "new")])
-            cur.execute("SELECT id, ctid::text, text, embedding FROM chunks ORDER BY id")
-            (a, a_at, _, a_emb), (b, b_at, b_text, b_emb) = cur.fetchall()
-            self.assertEqual((a_at, a_emb), (before[a], "v"))      # same row version, vector kept
-            self.assertNotEqual(b_at, before[b])
-            self.assertEqual((b_text, b_emb), ("new", None))
-        finally:
-            conn.rollback()
-            conn.close()
+        self.cur = self.conn.cursor()
+        self.cur.execute("CREATE TEMP TABLE chunks (id text, source_kind text, source_id text, chunk_idx int, "
+                         "project text, title text, text text, created text, updated text, content_hash text, "
+                         f"embedding vector({m.EMBED_DIM}), PRIMARY KEY (id, source_kind))")
+        self.cur.execute("CREATE TEMP TABLE embed_stale (id text PRIMARY KEY)")
+
+    def tearDown(self):
+        self.conn.rollback()
+        self.conn.close()
+
+    @staticmethod
+    def row(i, text):
+        return (f"doc:x#{i}", "doc", "doc:x", i, "p", "T", text, "2026-12-12", "2026-12-12", m.h(text))
+
+    def stored(self):
+        self.cur.execute("SELECT id, ctid::text, text, (embedding::real[])[1] FROM chunks ORDER BY id")
+        return {r[0]: r[1:] for r in self.cur.fetchall()}
+
+    def stale(self):
+        self.cur.execute("SELECT id FROM embed_stale ORDER BY id")
+        return [r[0] for r in self.cur.fetchall()]
+
+    def embed(self, between=None, limit=2):
+        """cmd_embed with a stand-in embedder whose vectors are all 2s; `between` runs while it works."""
+        def vectors(pair):
+            if between:
+                between()
+            return [(cid, [2.0] * m.EMBED_DIM) for cid, _ in pair]
+        with mock.patch.object(m, "load_conn", return_value=self.conn), \
+             mock.patch.object(m, "_ensure_email_class"), mock.patch.object(m, "EMBED_WORKERS", 1), \
+             mock.patch.object(m, "_embed_pairs", side_effect=vectors):
+            m.cmd_embed(type("A", (), {"limit": limit, "kind": ["doc"]})())
+
+    def test_an_identical_piece_is_left_alone_and_a_changed_one_keeps_its_vector_until_the_new(self):
+        m._upsert(self.cur, [self.row(0, "same"), self.row(1, "old")])
+        self.cur.execute("UPDATE chunks SET embedding = %s::vector", (m._vec([1.0] * m.EMBED_DIM),))
+        before = self.stored()
+        m._upsert(self.cur, [self.row(0, "same"), self.row(1, "new"), self.row(2, "added")])
+        after = self.stored()
+        self.assertEqual(after["doc:x#0"], before["doc:x#0"])            # the same row version
+        self.assertEqual(after["doc:x#1"][1:], ("new", 1.0))             # new text, old vector
+        self.assertEqual(after["doc:x#2"][1:], ("added", None))
+        self.assertEqual(self.stale(), ["doc:x#1"])
+        self.embed()
+        after = self.stored()
+        self.assertEqual([after[f"doc:x#{i}"][2] for i in range(3)], [1.0, 2.0, 2.0])
+        self.assertEqual(self.stale(), [])
+
+    def test_a_piece_changed_while_it_was_being_embedded_stays_in_line(self):
+        m._upsert(self.cur, [self.row(1, "old")])
+        self.cur.execute("UPDATE chunks SET embedding = %s::vector", (m._vec([1.0] * m.EMBED_DIM),))
+        m._upsert(self.cur, [self.row(1, "new")])
+        self.embed(between=lambda: m._upsert(self.cur, [self.row(1, "newer")]), limit=1)
+        self.assertEqual(self.stored()["doc:x#1"][1:], ("newer", 1.0))   # not the vector of "new"
+        self.assertEqual(self.stale(), ["doc:x#1"])
 
 
 class ReadAgainWhenTheReaderChanges(Isolated):
