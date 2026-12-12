@@ -415,6 +415,19 @@ class ADiskAway(Isolated):
         self.assertIn("Rebase onto it then", rows[0][6])
 
 
+class NotesWithADiskAway(Isolated):
+    def test_notes_are_read_and_nothing_on_the_absent_disk_is_pruned(self):
+        home = self.tmp / "home"
+        (home / "Projects" / "app" / "docs").mkdir(parents=True)
+        (home / "Projects" / "app" / "docs" / "a.md").write_text("# A note\n\nEdited this morning.\n", encoding="utf-8")
+        os.symlink("/Volumes/GONE/old-project", home / "Projects" / "old-project")   # an archived project
+        with mock.patch.object(m, "HOME", str(home)), mock.patch.object(m, "_stored_sources", return_value=set()):
+            rows = list(m.discover_docs())
+        self.assertEqual({r[2] for r in rows}, {"doc:app:app/docs/a.md"})
+        self.assertIn("doc", m._PARTIAL_KINDS)
+        self.assertEqual(m._READ_SOURCES["doc"], {"doc:app:app/docs/a.md"})
+
+
 class ReadAgainWhenTheReaderChanges(Isolated):
     def test_a_file_fingerprinted_by_the_old_reader_is_read_again(self):
         f = write(self.root / "p" / "s.jsonl", [REPLY_LINE])

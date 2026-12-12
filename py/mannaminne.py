@@ -990,6 +990,13 @@ def discover_docs():
     for f in _walk_docs(projects / "tillvaro", (".md",)):
         if f not in seen and not any(x in f for x in _DOC_EXCLUDE):
             files.append((projects, "repo", f))
+    # Archived projects are links onto FERMI: unplugged, their notes are not seen, so the kind is
+    # partial and only a note read this run loses the pieces it no longer has.
+    if projects.is_dir() and any(p.is_symlink() and not _volume_available(os.path.realpath(p))
+                                 for p in projects.iterdir()):
+        _PARTIAL_KINDS.add("doc")
+        print("  doc: linked projects on an unplugged disk; pruning only within the notes read",
+              file=sys.stderr, flush=True)
     _skip_if_unchanged("doc", [f for _, _, f in files])
     stored = _stored_sources("doc")
     for base, mode, f in files:
@@ -1035,6 +1042,7 @@ def discover_docs():
                 continue
             if not content.strip():
                 continue
+            _READ_SOURCES.setdefault("doc", set()).add(f"doc:{project}:{rel}")
             cr, up = _doc_dates(f)
             yield from _rows("doc", f"doc:{project}:{rel}", project, Path(f).stem, content, cr,
                              chunker=chunk_markdown, updated=up)
@@ -1049,6 +1057,7 @@ def discover_docs():
         except Exception:
             content = ""
         if content.strip():
+            _READ_SOURCES.setdefault("doc", set()).add("doc:global-claude:CLAUDE.md")
             cr, up = _doc_dates(str(global_claude))
             yield from _rows("doc", "doc:global-claude:CLAUDE.md", "global-claude",
                              "CLAUDE.md", content, cr, chunker=chunk_markdown, updated=up)
