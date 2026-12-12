@@ -3426,9 +3426,12 @@ def cmd_embed(args):
     cur.execute("DELETE FROM embed_stale s WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.id = s.id)")
     conn.commit()
     # build HNSW once vectors exist (idempotent)
-    cur.execute("SELECT count(*) FROM chunks WHERE embedding IS NOT NULL")
-    if cur.fetchone()[0] > 0:
-        print("ensuring HNSW index exists (cosine, half precision)...", flush=True)
+    # Looked up first: CREATE INDEX IF NOT EXISTS waits for every writer even when the index is
+    # there, and a count of all vectors reads the whole table, so a short run spent minutes here.
+    cur.execute("SELECT to_regclass('chunks_emb_hnsw') IS NULL AND EXISTS "
+                "(SELECT 1 FROM chunks WHERE embedding IS NOT NULL)")
+    if cur.fetchone()[0]:
+        print("building the HNSW index (cosine, half precision)...", flush=True)
         cur.execute(f"CREATE INDEX IF NOT EXISTS chunks_emb_hnsw ON chunks "
                     f"USING hnsw (({HALFVEC_ORDER}) halfvec_cosine_ops)")
         conn.commit()
