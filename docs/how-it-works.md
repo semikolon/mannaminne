@@ -28,8 +28,14 @@ fifths of the rows, sits in `chunks_mail` and everything else in `chunks_rest`, 
 indexes. A plain search leaves mail out (`-e` searches mail only, `-A` everything), so it walks a
 part small enough to stay in memory. A generated `tsvector` column and a
 trigram index serve keyword search, and an HNSW index over 1024-dimensional vectors serves
-semantic search. The text, its keyword index and its vector live in the same row, so a hybrid
-query needs one database and nothing to keep in sync.
+semantic search.
+
+**Word index.** The words of everything outside mail are also copied into a ranked index on the
+machine that searches (SQLite FTS5, `py/word_index.py`), because Postgres has to open every row that
+holds a word to rank it. Every ingest ends by comparing the copy with Postgres row by row and
+repairing the difference (about 7 seconds when nothing changed), so a missed run heals at the next
+one and a deleted file costs a minute to rebuild. While the copy is missing, of an older form, or more
+than three hours behind, searches use Postgres and say so on stderr.
 
 **Embed.** Qwen3-Embedding-4B, served through llama.cpp's OpenAI-compatible endpoint from a
 GTX 1650 in a home server. Large backfills run on a borrowed workstation GPU when its owner is
@@ -70,7 +76,9 @@ A reader that changes what it takes from a file that has not changed raises its 
 once more.
 
 **Search.** Keyword passes run first: an exact-phrase match for short queries, a search on all
-the terms, and a small probe per term. A vector search runs beside them. The ranked lists are
+the terms, and one on any of them, in which every match is ranked and a rare word weighs more than a
+common one (BM25). A search that covers mail still uses Postgres, with a small probe per term. A
+vector search runs beside them. The ranked lists are
 merged with reciprocal rank fusion and de-duplicated per document, so one long conversation
 cannot fill the page; identical text from two documents (a resumed session repeating a prompt)
 shows once. A per-term probe counts by how rare the term is, so *make* or *walk* in a long
@@ -100,6 +108,11 @@ scope has no embeddings yet, the search says how much.
   ran on a handful of rows. Two tests now run against the live index: a Swedish word must match,
   and a long Swedish query must stay under a time limit. Capping the candidate set took that
   query from about 50 seconds to under two.
+- **A cap is not a fix.** The cap looked at 5,000 of a common word's matches and ranked those, so the
+  search was fast when its pages were cached, 5 to 12 seconds when they were not, and never complete.
+  Ranking from the index itself removed both: every match counts and the question costs one query.
+  The first version ranked nothing, because SQLite's `bm25` is zero for every row when the index keeps
+  no word positions; a test with one rare word among 6,000 notes caught it, where the timing looked fine.
 - **It only forgets what it has proved is gone.** A nightly run deletes chunks it did not see, so
   a skipped file counts as seen, a source on an unplugged disk raises an error instead of looking
   empty, and mail is never deleted. Claude Code's transcripts live on two roots, the live folder

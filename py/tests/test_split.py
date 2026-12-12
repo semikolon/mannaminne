@@ -114,7 +114,7 @@ class TheSqlMatchesTheSplitTable(unittest.TestCase):
     def test_vector_search_orders_by_the_indexed_expression_and_excludes_mail(self):
         conn = FakeConn()
         orig = m._embed_batch
-        m._embed_batch = lambda texts, for_query=False: [[0.0] * m.EMBED_DIM]
+        m._embed_batch = lambda texts, for_query=False, within=None: [[0.0] * m.EMBED_DIM]
         try:
             m.search_results("anything", conn=conn, exclude=["email"])
         finally:

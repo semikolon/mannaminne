@@ -2778,9 +2778,21 @@ ALL = {"messenger": discover_messenger, "aichat": discover_aichat,
 
 # --- ingest -----------------------------------------------------------------
 
+def cmd_words(args):
+    """Make the word index on this machine equal to Postgres."""
+    import word_index
+    conn = load_conn()
+    try:
+        print(f"word index: {json.dumps(word_index.sync(conn))} -> {word_index.PATH}", flush=True)
+    finally:
+        conn.close()
+
+
 def cmd_ingest(args):
+    import word_index
     conn = load_conn()
     cur = conn.cursor()
+    word_index.mark_behind()
     kinds = args.sources or list(ALL)
     seen, total, completed_kinds = [], 0, []
     for kind in kinds:
@@ -2894,6 +2906,11 @@ def cmd_ingest(args):
             _save_fingerprint(kind, _PENDING_FINGERPRINTS[kind])
         _save_file_fps(kind)
     print(f"ingest done: {total} chunks. (full-text search is live now.)", flush=True)
+    # Left behind on a failure, the mark sends searches to Postgres after BEHIND_MAX, and the next ingest repairs it.
+    try:
+        print(f"word index: {json.dumps(word_index.sync(conn))}", flush=True)
+    except Exception as e:
+        print(f"word index NOT synced: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
 #: Pieces whose text changed while they had a vector. The old vector stays until the new one is
 #: made, so an edited note is found by meaning all along; embed takes these after the pieces that
@@ -3019,7 +3036,7 @@ def _z4_clear_cooldown():
     except Exception:
         pass
 
-def _embed_batch(texts, for_query=False):
+def _embed_batch(texts, for_query=False, within=None):
     global _EMBED_URL_CACHE
     errors = []
     ctx_exc = None
@@ -3048,6 +3065,8 @@ def _embed_batch(texts, for_query=False):
                 timeout = EMBED_TIMEOUT
             else:
                 timeout = EMBED_PROBE_TIMEOUT
+            if within is not None:
+                timeout = min(timeout, within)
             out = _post_embed(url, texts, timeout)
             _EMBED_URL_CACHE = url
             if url == Z4_EMBED_URL:
@@ -3628,28 +3647,106 @@ SNIPPET_SQL = ("ts_headline('simple',text,plainto_tsquery('simple',%s),"
                "'StartSel=«,StopSel=»,MaxWords=32,MinWords=14,"
                "MaxFragments=3,FragmentDelimiter= … ')")
 
-def _keyword_results(cur, q: str, where_scope: str, params_scope: list):
-    results = {}
+class _OutOfTime(Exception):
+    """The search's time budget is spent; what has been found so far stands."""
+
+
+def _left(deadline):
+    """Seconds left of the budget, or None when the search has none."""
+    return None if deadline is None else deadline - time.monotonic()
+
+
+def _timed(cur, sql: str, params: list, deadline=None):
+    """Run one query of a search. With a deadline the query may use what is left and no more: Postgres cancels it,
+    the savepoint keeps the transaction usable, and the caller goes on with what it already has."""
+    if deadline is None:
+        cur.execute(sql, params)
+        return cur.fetchall()
+    left = _left(deadline)
+    if left < 0.05:
+        raise _OutOfTime()
+    cur.execute("SAVEPOINT timed")
+    cur.execute("SELECT set_config('statement_timeout', %s, true)", [str(int(left * 1000))])
+    try:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    except Exception as e:
+        cur.execute("ROLLBACK TO SAVEPOINT timed")
+        if "statement timeout" in str(e):
+            raise _OutOfTime() from e
+        raise
+    cur.execute("RELEASE SAVEPOINT timed")
+    cur.execute("SELECT set_config('statement_timeout', '0', true)")
+    return rows
+
+
+#: The any-word list is one list ranked over the whole question, where the Postgres path gives each word its
+#: own short list at SOFT_TERM_WEIGHT. Picked from 0.4, 0.7, 1.0, 1.4 and 2.0 on the 41 questions of the three private
+#: sets (2026-12-12), so it is fitted to them: prior work found 9 of 13 by the Postgres path and 13 of 13 at 1.4, Swedish
+#: 13 and 14 of 24, the general set 4 of 4 both ways with the answer a little further down.
+ANY_WORD_WEIGHT = _env_float("MANNAMINNE_ANY_WORD_WEIGHT", 1.4, min_value=0.0)
+
+
+def _local_word_layers(q: str, scope, projects, exclude, results) -> bool:
+    """The all-words and any-word layers from the index on this machine (word_index.py). False when that
+    index cannot answer, and the caller uses Postgres."""
+    import word_index
+    if not word_index.covers(scope, exclude):
+        return False
+    why = word_index.why_not()
+    if why:
+        print(f"(word index on this machine not used: {why}; Postgres answers, slower and capped)", file=sys.stderr)
+        return False
+    kw = dict(scope=scope, projects=projects, exclude=exclude, limit=SEARCH_KEYWORD_LIMIT)
+    try:
+        every = word_index.search(list(dict.fromkeys(_TERM_RE.findall(q.lower()))), True, **kw)
+        some = word_index.search(_soft_terms(q), False,
+                                 prefix_from=SOFT_PREFIX_MIN_CHARS if SOFT_PREFIX else 0, **kw)
+    except Exception as e:
+        print(f"(word index on this machine failed: {e}; Postgres answers)", file=sys.stderr)
+        return False
+    for rows, weight in ((every, 1.6), (some, ANY_WORD_WEIGHT)):
+        for rank, (rid, kind, project, title, created, updated) in enumerate(rows, 1):
+            _add_keyword_result(results, (rid, kind, project, title, None, created, 0.0, updated), rank, weight=weight)
+    return True
+
+
+def _keyword_results(cur, q: str, where_scope: str, params_scope: list, deadline=None, results=None, local=None):
+    """`local`: the search's (scope, projects, exclude), when the index on this machine may answer."""
+    results = {} if results is None else results
+    done = local is not None and _local_word_layers(q, *local, results)
+    try:
+        _keyword_layers(cur, q, where_scope, params_scope, deadline, results, phrase_only=done)
+    except _OutOfTime:
+        pass
+    return results
+
+
+def _keyword_layers(cur, q: str, where_scope: str, params_scope: list, deadline, results, phrase_only=False):
     if _should_exact_phrase(q):
-        cur.execute(
+        rows = _timed(
+            cur,
             f"""SELECT id,source_kind,project,title,{SNIPPET_SQL},created,1.0 AS rank,updated
                 FROM chunks
                 WHERE text ILIKE %s{where_scope}
                 ORDER BY length(text) ASC
                 LIMIT %s""",
-            [q, f"%{q}%", *params_scope, min(SEARCH_KEYWORD_LIMIT, 25)])
-        for rank, r in enumerate(cur.fetchall(), 1):
+            [q, f"%{q}%", *params_scope, min(SEARCH_KEYWORD_LIMIT, 25)], deadline)
+        for rank, r in enumerate(rows, 1):
             _add_keyword_result(results, r, rank, weight=2.4, exact=True)
+    if phrase_only:
+        return
 
-    cur.execute(
+    rows = _timed(
+        cur,
         f"""SELECT id,source_kind,project,title,{SNIPPET_SQL},created,
                    ts_rank(tsv, plainto_tsquery('simple',%s)) AS rank,updated
             FROM chunks
             WHERE tsv @@ plainto_tsquery('simple',%s){where_scope}
             ORDER BY ts_rank(tsv, plainto_tsquery('simple',%s)) DESC
             LIMIT %s""",
-        [q, q, q, *params_scope, q, SEARCH_KEYWORD_LIMIT])
-    for rank, r in enumerate(cur.fetchall(), 1):
+        [q, q, q, *params_scope, q, SEARCH_KEYWORD_LIMIT], deadline)
+    for rank, r in enumerate(rows, 1):
         _add_keyword_result(results, r, rank, weight=1.6)
 
     # Each soft term weighs by how rare it is where the search looks (2026-10-25): a word matching
@@ -3658,11 +3755,15 @@ def _keyword_results(cur, q: str, where_scope: str, params_scope: list):
     # seven-word question gave a chunk a vote for each common word it shared. Splitting one weight
     # evenly across the terms was tried first and lowered prior-art MRR from 0.61 to 0.54, since it
     # weakened the one rare word a long question hinges on as much as the common ones.
-    for term in _soft_terms(q):
+    # With a deadline the longest words go first: they are the likeliest to be rare, so a budget that runs out
+    # has spent itself on the words a question hinges on.
+    terms = _soft_terms(q)
+    for term in terms if deadline is None else sorted(terms, key=len, reverse=True):
         # Rank a BOUNDED candidate set, not every match — see
         # SEARCH_SOFT_CANDIDATE_CAP for the measurements and why precision holds.
         tsq = _soft_tsquery(term)
-        cur.execute(
+        rows = _timed(
+            cur,
             f"""SELECT id,source_kind,project,title,{SNIPPET_SQL},created,
                        ts_rank(tsv, to_tsquery('simple',%s)) AS rank,updated,
                        count(*) OVER () AS df
@@ -3673,8 +3774,7 @@ def _keyword_results(cur, q: str, where_scope: str, params_scope: list):
                 ORDER BY ts_rank(tsv, to_tsquery('simple',%s)) DESC
                 LIMIT %s""",
             [q, tsq, tsq, *params_scope, SEARCH_SOFT_CANDIDATE_CAP,
-             tsq, SEARCH_SOFT_PER_TERM_LIMIT])
-        rows = cur.fetchall()
+             tsq, SEARCH_SOFT_PER_TERM_LIMIT], deadline)
         if not rows:
             continue
         df = rows[0][8]
@@ -3682,10 +3782,71 @@ def _keyword_results(cur, q: str, where_scope: str, params_scope: list):
         weight = SOFT_TERM_WEIGHT * (0.5 + rarity)
         for rank, r in enumerate(rows, 1):
             _add_keyword_result(results, r[:8], rank, weight=weight)
+
+def _fill_snippets(cur, q: str, ranked):
+    """The passage around the match for the hits that are shown and lack one, in one query."""
+    missing = [x["r"][0] for x in ranked if x["r"][4] is None]
+    if not missing:
+        return
+    try:
+        cur.execute(f"SELECT id,{SNIPPET_SQL} FROM chunks WHERE id = ANY(%s)", [q, missing])
+        found = dict(cur.fetchall())
+    except Exception as e:
+        print(f"(snippets skipped: {e})", file=sys.stderr)
+        return
+    for x in ranked:
+        if x["r"][4] is None:
+            x["r"] = x["r"][:4] + (found.get(x["r"][0], ""),) + x["r"][5:]
+
+
+def _semantic_results(cur, q: str, where_scope: str, params_scope: list, results: dict, deadline=None):
+    """The passages nearest in meaning, merged into `results`. Never breaks a search: no embedder, or no
+    time left, and the keyword layer stands alone."""
+    try:
+        left = _left(deadline)
+        # At most half the budget waits for the embedder: it has one slot, and the nightly fill can be in it.
+        qe = _vec(_embed_batch([_embed_query_text(q)], for_query=True,
+                               within=None if left is None else max(0.3, left / 2))[0])
+        try:
+            cur.execute(f"SET LOCAL hnsw.ef_search = {HNSW_EF_SEARCH}")
+            # A scoped search filters the HNSW candidates AFTER the index walk, so
+            # when the scope is a small share of the corpus most of the ef_search
+            # candidates are thrown away (measured 2026-10-16: a doc-scoped query
+            # kept 55 of 100, with docs ~5 % of 2.35 M chunks). pgvector 0.8's
+            # iterative scan keeps walking until the LIMIT is met. On the prior-art
+            # set it turned the one miss into a rank-1 hit (recall 0.92 -> 1.00,
+            # MRR 0.53 -> 0.60). Unscoped searches need no filter and skip it.
+            if where_scope:
+                cur.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+        except Exception:
+            pass
+        rows = _timed(
+            cur,
+            f"""SELECT id,source_kind,project,title,NULL::text,created,
+                       1-(embedding<=>%s::vector) AS sem,updated FROM chunks
+                WHERE embedding IS NOT NULL{where_scope}
+                ORDER BY {HALFVEC_ORDER}<=>%s::halfvec({EMBED_DIM}) LIMIT %s""",
+            [qe, *params_scope, qe, SEARCH_SEMANTIC_LIMIT], deadline)
+        for rank, r in enumerate(rows, 1):
+            rid = r[0]
+            if rid in results:
+                results[rid]["sem"] = float(r[6])
+                results[rid]["sem_rank"] = rank
+            else:
+                results[rid] = {"r": r[:6] + (r[7],), "kw": False, "sem": float(r[6]),
+                                "kwscore": 0.0, "sem_rank": rank}
+    except _OutOfTime:
+        print("(semantic layer skipped: out of time)", file=sys.stderr)
+    except Exception as e:
+        print(f"(semantic layer skipped: {e})", file=sys.stderr)
     return results
 
+
 def search_results(q: str, scope=None, projects=None, keyword=False, limit=12, conn=None,
-                   exclude=None):
+                   exclude=None, within=None):
+    """`within`: a time budget in seconds. The search returns what it has found when the budget is spent,
+    instead of the caller killing it and getting nothing."""
+    deadline = None if within is None else time.monotonic() + within
     owned = conn is None
     conn = conn or load_conn()
     cur = conn.cursor()
@@ -3710,42 +3871,18 @@ def search_results(q: str, scope=None, projects=None, keyword=False, limit=12, c
         where_parts.append(" AND project = ANY(%s)")
         params_scope.append(projects)
     where_scope = "".join(where_parts)
-    # 1) keyword layer, no GPU. Exact phrase is intentionally limited to short
-    #    queries; long natural-language queries are better served by FTS layers.
-    results = _keyword_results(cur, q, where_scope, params_scope)
-    # 2) semantic layer (if embeddings exist + embedder reachable)
-    if not keyword:
-        try:
-            qe = _vec(_embed_batch([_embed_query_text(q)], for_query=True)[0])
-            try:
-                cur.execute(f"SET LOCAL hnsw.ef_search = {HNSW_EF_SEARCH}")
-                # A scoped search filters the HNSW candidates AFTER the index walk, so
-                # when the scope is a small share of the corpus most of the ef_search
-                # candidates are thrown away (measured 2026-10-16: a doc-scoped query
-                # kept 55 of 100, with docs ~5 % of 2.35 M chunks). pgvector 0.8's
-                # iterative scan keeps walking until the LIMIT is met. On the prior-art
-                # set it turned the one miss into a rank-1 hit (recall 0.92 -> 1.00,
-                # MRR 0.53 -> 0.60). Unscoped searches need no filter and skip it.
-                if where_scope:
-                    cur.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
-            except Exception:
-                pass
-            cur.execute(
-                f"""SELECT id,source_kind,project,title,{SNIPPET_SQL},created,
-                           1-(embedding<=>%s::vector) AS sem,updated FROM chunks
-                    WHERE embedding IS NOT NULL{where_scope}
-                    ORDER BY {HALFVEC_ORDER}<=>%s::halfvec({EMBED_DIM}) LIMIT %s""",
-                [q, qe, *params_scope, qe, SEARCH_SEMANTIC_LIMIT])
-            for rank, r in enumerate(cur.fetchall(), 1):
-                rid = r[0]
-                if rid in results:
-                    results[rid]["sem"] = float(r[6])
-                    results[rid]["sem_rank"] = rank
-                else:
-                    results[rid] = {"r": r[:6] + (r[7],), "kw": False, "sem": float(r[6]),
-                                    "kwscore": 0.0, "sem_rank": rank}
-        except Exception as e:
-            print(f"(semantic layer skipped: {e})", file=sys.stderr)
+    # Two layers. Keyword: no GPU; exact phrase only for short queries, since the FTS layers serve long
+    # natural-language ones better. Semantic: when embeddings exist and the embedder answers. Without a
+    # budget the keyword layer runs first; with one, the semantic layer does, because it answers in about
+    # the same time whatever the question's length while the keyword layer runs one query for each word.
+    local = (scope, projects, exclude)
+    if deadline is not None and not keyword:
+        results = _semantic_results(cur, q, where_scope, params_scope, {}, deadline)
+        _keyword_results(cur, q, where_scope, params_scope, deadline, results, local=local)
+    else:
+        results = _keyword_results(cur, q, where_scope, params_scope, deadline, local=local)
+        if not keyword:
+            _semantic_results(cur, q, where_scope, params_scope, results)
     hashes = {}
     if results:
         try:
@@ -3755,6 +3892,7 @@ def search_results(q: str, scope=None, projects=None, keyword=False, limit=12, c
         except Exception as e:
             print(f"(duplicate check skipped: {e})", file=sys.stderr)
     ranked = _fuse_ranked(results, limit, hashes)
+    _fill_snippets(cur, q, ranked)
     if owned:
         conn.close()
     return ranked
@@ -3821,8 +3959,9 @@ def cmd_search(args):
     scope = _scope(args)
     exclude = _exclude(args, scope)
     projects = _project_scope(args)
+    within = getattr(args, "within", None)
     cover, counter = {}, None
-    if not args.keyword:
+    if not args.keyword and within is None:
         import threading
 
         def _count():
@@ -3833,7 +3972,7 @@ def cmd_search(args):
         counter = threading.Thread(target=_count, daemon=True)
         counter.start()
     ranked = search_results(q, scope=scope, projects=projects,
-                            keyword=args.keyword, limit=args.limit, exclude=exclude)
+                            keyword=args.keyword, limit=args.limit, exclude=exclude, within=within)
     if counter:
         counter.join(timeout=2.5)
         note = _coverage_notice(cover.get("rows"), cover.get("error"), late=counter.is_alive())
@@ -4102,6 +4241,9 @@ def _add_search_args(sp):
                          "(from 2026-01-16)")
     sp.add_argument("-P", "--project", "--repo", nargs="*",
                     help="restrict to project/repo(s), e.g. --project brf-auto")
+    sp.add_argument("--within", type=float, default=None, metavar="SECONDS",
+                    help="return what is found within this many seconds, meaning first, then the longest words; "
+                         "no embedding-coverage notice (for hooks, which someone waits for)")
     sp.add_argument("--whole", action="store_true",
                     help="JSONL only: add a `text` field with each hit's whole chunk. The snippet is a "
                          "window on the match for choosing what to open; a reader that quotes or predicts "
@@ -4114,13 +4256,13 @@ def _add_search_args(sp):
 
 def main():
     argv = sys.argv[1:]
-    cmds = {"ingest", "embed", "stats", "search", "eval", "judge-mail"}
+    cmds = {"ingest", "embed", "stats", "search", "eval", "judge-mail", "sync-words"}
     if not argv or argv[0] not in cmds:
         sp = argparse.ArgumentParser(prog="mannaminne")
         _add_search_args(sp)
         a = sp.parse_args(argv)
         if not a.query:
-            print("usage: mannaminne <query> | ingest [--sources ...] | embed | search [-smdan] | stats | judge-mail")
+            print("usage: mannaminne <query> | ingest [--sources ...] | embed | search [-smdan] | stats | judge-mail | sync-words")
             return
         cmd_search(a)
         return
@@ -4139,6 +4281,8 @@ def main():
         sp.add_argument("--sender", nargs="*", default=None,
                         help="only mail from these sender domains (subdomains count)")
         cmd_embed(sp.parse_args(rest))
+    elif cmd == "sync-words":
+        cmd_words(None)
     elif cmd == "stats":
         if "--waiting" in rest:   # one number, for scripts: the embedding queue
             conn = load_conn()
