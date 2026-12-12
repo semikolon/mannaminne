@@ -104,7 +104,8 @@ scope has no embeddings yet, the search says how much.
   empty, and mail is never deleted. Claude Code's transcripts live on two roots, the live folder
   and an archive disk; with the archive unplugged the live sessions are still read, and only a
   session read whole loses the pieces it no longer has. A live file with no turns, left when the app renames a moved
-  session, leaves that session to the archive's copy.
+  session, leaves that session to the archive's copy. Archived projects are links onto the same
+  disk, so notes follow the same rule while it is away.
 - **Gone means gone from the copy that is kept, and only where one is declared**.
   Screenshots are deleted from Photos to free iCloud while their originals and Photos records stay
   on VOLTA (`.osxphotos_export.db`), so a screenshot that has left the library is read from VOLTA
