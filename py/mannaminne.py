@@ -2799,13 +2799,10 @@ def cmd_ingest(args):
     kinds = args.sources or list(ALL)
     seen, total, completed_kinds = [], 0, []
     for kind in kinds:
-        n, batch = 0, []
+        n = 0
         try:
-            for row in ALL[kind]():
-                seen.append(row[0]); batch.append(row)
-                if len(batch) >= 500:
-                    _upsert(cur, batch); conn.commit(); n += len(batch); batch = []
-            if batch:
+            for batch in _batches(ALL[kind]()):
+                seen.extend(row[0] for row in batch)
                 _upsert(cur, batch); conn.commit(); n += len(batch)
         except SourceUnavailable as e:
             conn.rollback()
@@ -2922,32 +2919,78 @@ def cmd_ingest(args):
 _STALE_TABLE = "CREATE TABLE IF NOT EXISTS embed_stale (id text PRIMARY KEY)"
 
 
+#: When a source last changed, beside the chunks and not in them: writing a new date into a chunk
+#: that has a vector costs an entry in the vector index (15 ms against 1 ms for a chunk without
+#: one), and every chunk of a note got one each day the note was touched. Search shows this date.
+_DATES_TABLE = "CREATE TABLE IF NOT EXISTS source_dates (source_id text PRIMARY KEY, updated text)"
+
+
 def _upsert(cur, rows):
-    """Write the rows that differ from what is stored, and only those. Rewriting an identical row
-    adds a new row version and new entries in every index, the vector index included, with cold
-    pages read from Darwin's disk (500 rows took over 30 seconds). A changed text keeps its old
-    vector and is listed in embed_stale for a new one."""
+    """Write the rows that differ from what is stored, and only those. Three cases for a text that
+    is new at its place: the same text stood elsewhere in the source (a paragraph added above moves
+    every chunk below it), so its vector moves with it and nothing is embedded again; the place had
+    another text with a vector, which stays until a new one is made (embed_stale); or neither, and
+    it waits for its first vector. A batch holds whole sources where it can (_batches), since a
+    moved text is looked for among the source's rows as they stood before the batch."""
     if not rows:
         return
-    cur.execute("SELECT id, content_hash, title, project, created, updated, embedding IS NOT NULL "
-                "FROM chunks WHERE source_kind = ANY(%s) AND id = ANY(%s)",
-                (sorted({r[1] for r in rows}), [r[0] for r in rows]))
+    kinds = sorted({r[1] for r in rows})
+    cur.execute("SELECT id, content_hash, title, project, created, embedding IS NOT NULL "
+                "FROM chunks WHERE source_kind = ANY(%s) AND id = ANY(%s)", (kinds, [r[0] for r in rows]))
     have = {r[0]: tuple(r[1:]) for r in cur.fetchall()}
-    changed = [r for r in rows if r[0] not in have
-               or have[r[0]][:5] != (r[9], r[5], r[4], r[7], r[8])]
-    stale = [r[0] for r in changed if r[0] in have and have[r[0]][5] and have[r[0]][0] != r[9]]
-    if changed:
-        cur.executemany(
-            """INSERT INTO chunks (id,source_kind,source_id,chunk_idx,project,title,text,created,updated,content_hash)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (id, source_kind) DO UPDATE SET
-                 text=EXCLUDED.text, title=EXCLUDED.title, project=EXCLUDED.project,
-                 created=EXCLUDED.created, updated=EXCLUDED.updated,
-                 content_hash=EXCLUDED.content_hash""",
-            changed)
+    changed = [r for r in rows if r[0] not in have or have[r[0]][:4] != (r[9], r[5], r[4], r[7])]
+    new_text = [r for r in changed if r[0] not in have or have[r[0]][0] != r[9]]
+    moved = set()
+    if any(r[0] in have for r in new_text):
+        cur.execute("CREATE TEMP TABLE IF NOT EXISTS moved_vectors (content_hash text PRIMARY KEY, embedding vector)")
+        cur.execute("TRUNCATE moved_vectors")
+        cur.execute(_STALE_TABLE)
+        cur.execute("""INSERT INTO moved_vectors
+                       SELECT DISTINCT ON (c.content_hash) c.content_hash, c.embedding FROM chunks c
+                       WHERE c.source_kind = ANY(%s) AND c.source_id = ANY(%s) AND c.content_hash = ANY(%s)
+                         AND c.embedding IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM embed_stale s WHERE s.id = c.id)""",
+                    (kinds, sorted({r[2] for r in new_text}), sorted({r[9] for r in new_text})))
+        cur.execute("SELECT content_hash FROM moved_vectors")
+        moved = {r[0] for r in cur.fetchall()}
+    insert = """INSERT INTO chunks (id,source_kind,source_id,chunk_idx,project,title,text,created,updated,content_hash{col})
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s{val})
+                ON CONFLICT (id, source_kind) DO UPDATE SET
+                  text=EXCLUDED.text, title=EXCLUDED.title, project=EXCLUDED.project,
+                  created=EXCLUDED.created, updated=EXCLUDED.updated,
+                  content_hash=EXCLUDED.content_hash{upd}"""
+    with_vector = [r for r in new_text if r[9] in moved]
+    ids = {r[0] for r in with_vector}
+    plain = [r for r in changed if r[0] not in ids]
+    if plain:
+        cur.executemany(insert.format(col="", val="", upd=""), plain)
+    if with_vector:
+        cur.executemany(insert.format(
+            col=",embedding", val=",(SELECT embedding FROM moved_vectors WHERE content_hash=%s)",
+            upd=", embedding=EXCLUDED.embedding"), [(*r, r[9]) for r in with_vector])
+        cur.execute("DELETE FROM embed_stale WHERE id = ANY(%s)", (sorted(ids),))
+    stale = [r[0] for r in new_text if r[0] not in ids and r[0] in have and have[r[0]][4]]
     if stale:
         cur.execute(_STALE_TABLE)
         cur.execute("INSERT INTO embed_stale (id) SELECT unnest(%s::text[]) ON CONFLICT DO NOTHING", (stale,))
+    dates = {r[2]: r[8] for r in rows if r[8]}
+    cur.execute(_DATES_TABLE)
+    cur.execute("INSERT INTO source_dates SELECT * FROM unnest(%s::text[], %s::text[]) "
+                "ON CONFLICT (source_id) DO UPDATE SET updated = EXCLUDED.updated "
+                "WHERE source_dates.updated IS DISTINCT FROM EXCLUDED.updated",
+                (list(dates), list(dates.values())))
+
+
+def _batches(rows, size=500, most=4000):
+    """Rows in batches of at least `size` that end where a source ends, or at `most`."""
+    batch = []
+    for row in rows:
+        if len(batch) >= most or (len(batch) >= size and row[2] != batch[-1][2]):
+            yield batch
+            batch = []
+        batch.append(row)
+    if batch:
+        yield batch
 
 # --- embed ------------------------------------------------------------------
 
@@ -3625,6 +3668,22 @@ def _fuse_ranked(results, limit: int, hashes=None):
             break
     return out
 
+def _show_source_dates(cur, ranked):
+    """Each hit's last-changed date is its source's, which the chunks do not carry (_DATES_TABLE)."""
+    sources = {str(x["r"][0]).rsplit("#", 1)[0] for x in ranked}
+    if not sources:
+        return
+    try:
+        cur.execute("SELECT source_id, updated FROM source_dates WHERE source_id = ANY(%s)", (sorted(sources),))
+        dates = {r[0]: r[1] for r in cur.fetchall()}
+    except Exception:
+        return                       # the hits keep the date their chunk was written with
+    for x in ranked:
+        day = dates.get(str(x["r"][0]).rsplit("#", 1)[0])
+        if day:
+            x["r"] = (*x["r"][:6], day, *x["r"][7:])
+
+
 def _add_keyword_result(results, row, rank: int, weight: float, exact: bool = False):
     rid = row[0]
     if rid not in results:
@@ -3895,6 +3954,7 @@ def search_results(q: str, scope=None, projects=None, keyword=False, limit=12, c
         except Exception as e:
             print(f"(duplicate check skipped: {e})", file=sys.stderr)
     ranked = _fuse_ranked(results, limit, hashes)
+    _show_source_dates(cur, ranked)
     _fill_snippets(cur, q, ranked)
     if owned:
         conn.close()

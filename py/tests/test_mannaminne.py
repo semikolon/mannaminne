@@ -658,7 +658,7 @@ class IngestPruneSafetyTests(unittest.TestCase):
             yield  # pragma: no cover — makes this a generator
 
         def normal():
-            yield ("doc:one#0", "doc", "doc:one", 0, "proj", "T", "body", "", "hash")
+            yield ("doc:one#0", "doc", "doc:one", 0, "proj", "T", "body", "", "", "hash")
 
         args = type("A", (), {"sources": ["session", "doc"]})()
         with mock.patch.object(m, "load_conn", return_value=FakeConn()), \
@@ -796,7 +796,7 @@ class SourceFingerprintTests(unittest.TestCase):
             yield  # pragma: no cover
 
         def normal():
-            yield ("x:1", "x", "x:1", 0, "p", "T", "body", "", "hh")
+            yield ("x:1", "x", "x:1", 0, "p", "T", "body", "", "", "hh")
 
         args = type("A", (), {"sources": ["doc", "x"]})()
         with mock.patch.object(m, "load_conn", return_value=FakeConn()), \

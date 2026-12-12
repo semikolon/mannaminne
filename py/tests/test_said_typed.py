@@ -444,6 +444,7 @@ class WritingAndEmbeddingPieces(unittest.TestCase):
                          "project text, title text, text text, created text, updated text, content_hash text, "
                          f"embedding vector({m.EMBED_DIM}), PRIMARY KEY (id, source_kind))")
         self.cur.execute("CREATE TEMP TABLE embed_stale (id text PRIMARY KEY)")
+        self.cur.execute("CREATE TEMP TABLE source_dates (source_id text PRIMARY KEY, updated text)")
 
     def tearDown(self):
         self.conn.rollback()
@@ -487,6 +488,26 @@ class WritingAndEmbeddingPieces(unittest.TestCase):
         self.assertEqual([after[f"doc:x#{i}"][2] for i in range(3)], [1.0, 2.0, 2.0])
         self.assertEqual(self.stale(), [])
 
+    def test_pieces_moved_by_a_paragraph_above_take_their_vectors_along(self):
+        m._upsert(self.cur, [self.row(i, t) for i, t in enumerate(["one", "two", "three"])])
+        for i in range(3):
+            self.cur.execute("UPDATE chunks SET embedding = %s::vector WHERE id = %s",
+                             (m._vec([float(i + 1)] * m.EMBED_DIM), f"doc:x#{i}"))
+        m._upsert(self.cur, [self.row(i, t) for i, t in enumerate(["added on top", "one", "two", "three"])])
+        after = self.stored()
+        self.assertEqual([after[f"doc:x#{i}"][1:] for i in range(1, 4)],
+                         [("one", 1.0), ("two", 2.0), ("three", 3.0)])
+        self.assertEqual(self.stale(), ["doc:x#0"])          # only the new paragraph needs a vector
+
+    def test_a_new_date_alone_leaves_the_pieces_untouched_and_search_shows_it(self):
+        m._upsert(self.cur, [self.row(0, "same")])
+        before = self.stored()
+        m._upsert(self.cur, [(*self.row(0, "same")[:8], "2026-12-13", m.h("same"))])
+        self.assertEqual(self.stored(), before)
+        hit = [{"r": ("doc:x#0", "doc", "p", "T", "snippet", "2026-12-01", "2026-12-12")}]
+        m._show_source_dates(self.cur, hit)
+        self.assertEqual(hit[0]["r"][6], "2026-12-13")
+
     def test_a_piece_changed_while_it_was_being_embedded_stays_in_line(self):
         m._upsert(self.cur, [self.row(1, "old")])
         self.cur.execute("UPDATE chunks SET embedding = %s::vector", (m._vec([1.0] * m.EMBED_DIM),))
@@ -494,6 +515,13 @@ class WritingAndEmbeddingPieces(unittest.TestCase):
         self.embed(between=lambda: m._upsert(self.cur, [self.row(1, "newer")]), limit=1)
         self.assertEqual(self.stored()["doc:x#1"][1:], ("newer", 1.0))   # not the vector of "new"
         self.assertEqual(self.stale(), ["doc:x#1"])
+
+
+class BatchesHoldWholeSources(unittest.TestCase):
+    def test_a_batch_ends_with_its_source_unless_the_source_is_huge(self):
+        rows = [(f"{s}#{i}", "doc", s) for s, n in (("a", 400), ("b", 300), ("c", 10), ("d", 9000)) for i in range(n)]
+        got = [(b[0][0], b[-1][0], len(b)) for b in m._batches(iter(rows))]
+        self.assertEqual(got, [("a#0", "b#299", 700), ("c#0", "d#3989", 4000), ("d#3990", "d#7989", 4000), ("d#7990", "d#8999", 1010)])
 
 
 class ReadAgainWhenTheReaderChanges(Isolated):
