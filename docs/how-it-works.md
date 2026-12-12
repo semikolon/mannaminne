@@ -19,7 +19,8 @@ Markdown is cut at its headings. Code is cut along its syntax tree with tree-sit
 cAST method: small sibling nodes are merged and large ones split, so a function that fits stays
 whole, and each chunk starts with its file path and symbol name so the vector knows where it
 came from. A commit message is one chunk. Every chunk carries a hash of its text, so a re-run
-rewrites only what changed and re-embeds only that. A file whose size and modification time are
+rewrites only what changed and re-embeds only that, and a changed chunk keeps its old vector until
+the new one is made, so an edited note never drops out of search by meaning. A file whose size and modification time are
 unchanged is not read at all.
 
 **Store.** One `chunks` table in Postgres 16 with pgvector, partitioned by source: mail, four
