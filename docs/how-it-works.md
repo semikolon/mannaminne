@@ -20,7 +20,9 @@ cAST method: small sibling nodes are merged and large ones split, so a function 
 whole, and each chunk starts with its file path and symbol name so the vector knows where it
 came from. A commit message is one chunk. Every chunk carries a hash of its text, so a re-run
 rewrites only what changed and re-embeds only that, and a changed chunk keeps its old vector until
-the new one is made, so an edited note never drops out of search by meaning. A file whose size and modification time are
+the new one is made, so an edited note never drops out of search by meaning. Chunks are numbered by
+place, so a paragraph added at the top moves every chunk below it; a text that only moved brings its
+vector along. A file whose size and modification time are
 unchanged is not read at all.
 
 **Store.** One `chunks` table in Postgres 16 with pgvector, partitioned by source: mail, four
