@@ -428,6 +428,34 @@ class NotesWithADiskAway(Isolated):
         self.assertEqual(m._READ_SOURCES["doc"], {"doc:app:app/docs/a.md"})
 
 
+class UnchangedPiecesAreNotRewritten(unittest.TestCase):
+    def test_only_a_changed_piece_is_written_and_loses_its_embedding(self):
+        try:
+            conn = m.load_conn()
+        except BaseException as e:
+            self.skipTest(f"index unreachable: {e}")
+        try:
+            cur = conn.cursor()
+            # A temporary table named like the real one, so nothing reaches the index.
+            cur.execute("CREATE TEMP TABLE chunks (id text, source_kind text, source_id text, chunk_idx int, "
+                        "project text, title text, text text, created text, updated text, content_hash text, "
+                        "embedding text, PRIMARY KEY (id, source_kind))")
+            row = lambda i, text: (f"doc:x#{i}", "doc", "doc:x", i, "p", "T", text, "2026-12-12", "2026-12-12", m.h(text))
+            m._upsert(cur, [row(0, "same"), row(1, "old")])
+            cur.execute("UPDATE chunks SET embedding = 'v'")
+            cur.execute("SELECT id, ctid::text FROM chunks ORDER BY id")
+            before = dict(cur.fetchall())
+            m._upsert(cur, [row(0, "same"), row(1, "new")])
+            cur.execute("SELECT id, ctid::text, text, embedding FROM chunks ORDER BY id")
+            (a, a_at, _, a_emb), (b, b_at, b_text, b_emb) = cur.fetchall()
+            self.assertEqual((a_at, a_emb), (before[a], "v"))      # same row version, vector kept
+            self.assertNotEqual(b_at, before[b])
+            self.assertEqual((b_text, b_emb), ("new", None))
+        finally:
+            conn.rollback()
+            conn.close()
+
+
 class ReadAgainWhenTheReaderChanges(Isolated):
     def test_a_file_fingerprinted_by_the_old_reader_is_read_again(self):
         f = write(self.root / "p" / "s.jsonl", [REPLY_LINE])

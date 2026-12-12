@@ -2898,7 +2898,9 @@ def cmd_ingest(args):
     print(f"ingest done: {total} chunks. (full-text search is live now.)", flush=True)
 
 def _upsert(cur, rows):
-    # Upsert; if the chunk text changed (hash differs) reset its embedding so it re-embeds.
+    # Upsert; if the chunk text changed (hash differs) reset its embedding so it re-embeds. A row
+    # already stored with the same text and fields is left untouched: rewriting it would add a new
+    # row version and new entries in every index, the vector index included.
     cur.executemany(
         """INSERT INTO chunks (id,source_kind,source_id,chunk_idx,project,title,text,created,updated,content_hash)
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
@@ -2907,7 +2909,10 @@ def _upsert(cur, rows):
              created=EXCLUDED.created, updated=EXCLUDED.updated,
              embedding = CASE WHEN chunks.content_hash <> EXCLUDED.content_hash
                               THEN NULL ELSE chunks.embedding END,
-             content_hash=EXCLUDED.content_hash""",
+             content_hash=EXCLUDED.content_hash
+           WHERE (chunks.content_hash, chunks.title, chunks.project, chunks.created, chunks.updated)
+             IS DISTINCT FROM (EXCLUDED.content_hash, EXCLUDED.title, EXCLUDED.project,
+                               EXCLUDED.created, EXCLUDED.updated)""",
         rows)
 
 # --- embed ------------------------------------------------------------------
