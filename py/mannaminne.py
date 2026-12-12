@@ -4256,13 +4256,14 @@ def _add_search_args(sp):
 
 def main():
     argv = sys.argv[1:]
-    cmds = {"ingest", "embed", "stats", "search", "eval", "judge-mail", "sync-words"}
+    cmds = {"ingest", "embed", "stats", "search", "eval", "judge-mail", "sync-words", "beside"}
     if not argv or argv[0] not in cmds:
         sp = argparse.ArgumentParser(prog="mannaminne")
         _add_search_args(sp)
         a = sp.parse_args(argv)
         if not a.query:
-            print("usage: mannaminne <query> | ingest [--sources ...] | embed | search [-smdan] | stats | judge-mail | sync-words")
+            print("usage: mannaminne <query> | ingest [--sources ...] | embed | search [-smdan] | stats | judge-mail | "
+                  "sync-words | beside (which documents lie beside a whole text, piece by piece)")
             return
         cmd_search(a)
         return
@@ -4283,6 +4284,12 @@ def main():
         cmd_embed(sp.parse_args(rest))
     elif cmd == "sync-words":
         cmd_words(None)
+    elif cmd == "beside":
+        sp = argparse.ArgumentParser(prog="mannaminne beside", description="Reads {\"pieces\": [...], \"projects\": [...]} "
+                                     "on stdin; prints the documents nearest to each piece.")
+        sp.add_argument("--within", type=float, default=None, metavar="SECONDS")
+        import beside
+        beside.main(sp.parse_args(rest).within)
     elif cmd == "stats":
         if "--waiting" in rest:   # one number, for scripts: the embedding queue
             conn = load_conn()

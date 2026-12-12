@@ -93,6 +93,11 @@ scope has no embeddings yet, the search says how much.
   needle in the haystack. Full-text search finds it the moment a chunk is ingested, before any
   GPU time is spent, and semantic search fills in as the vectors arrive. That is how the index
   grew to millions of chunks on a small GPU without ever being blind.
+- **A whole text is searched statement by statement.** `mannaminne beside` takes a text being written and finds the
+  documents that lie beside it. Searched as one question, a text of 21 short lines brought up broad overview pages and
+  put the document that mattered 22nd; searched line by line, the same document was first for one of the lines. The
+  statements are embedded four at a time and looked up in parallel, about 3 seconds for 21 lines, and `--within` holds
+  it to a time limit: they are taken spread over the text, and the answer says how many were reached.
 - **Postgres instead of a separate vector database.** The first version, a small Rust tool from
   March 2026 (`src/`), kept its index in memory and embedded only the first 800 or so characters
   of each item. The rebuild on Postgres in June gave full coverage, one store for both kinds of
