@@ -2803,7 +2803,7 @@ def cmd_ingest(args):
         try:
             for batch in _batches(ALL[kind]()):
                 seen.extend(row[0] for row in batch)
-                _upsert(cur, batch); conn.commit(); n += len(batch)
+                _written(conn, lambda: _upsert(cur, batch)); n += len(batch)
         except SourceUnavailable as e:
             conn.rollback()
             print(f"  {kind}: SKIPPED — {e} (existing chunks preserved, NOT pruned)", flush=True)
@@ -2919,6 +2919,23 @@ def cmd_ingest(args):
 _STALE_TABLE = "CREATE TABLE IF NOT EXISTS embed_stale (id text PRIMARY KEY)"
 
 
+def _written(conn, work, tries=6):
+    """Run `work` and commit it; when Postgres ended it to break a deadlock, roll back and do it
+    again. Two writers that lock the same rows in different orders stop each other, and one is
+    picked to fail: a reread at 02:08 ended the night's embedding after 2,500 of 21,097 chunks."""
+    for n in range(1, tries + 1):
+        try:
+            out = work()
+            conn.commit()
+            return out
+        except Exception as e:
+            if type(e).__name__ != "DeadlockDetected" or n == tries:
+                raise
+            conn.rollback()
+            print(f"  another writer held the same rows (try {n}); doing this batch again", flush=True)
+            time.sleep(n)
+
+
 #: When a source last changed, beside the chunks and not in them: writing a new date into a chunk
 #: that has a vector costs an entry in the vector index (15 ms against 1 ms for a chunk without
 #: one), and every chunk of a note got one each day the note was touched. Search shows this date.
@@ -2939,6 +2956,7 @@ def _upsert(cur, rows):
                 "FROM chunks WHERE source_kind = ANY(%s) AND id = ANY(%s)", (kinds, [r[0] for r in rows]))
     have = {r[0]: tuple(r[1:]) for r in cur.fetchall()}
     changed = [r for r in rows if r[0] not in have or have[r[0]][:4] != (r[9], r[5], r[4], r[7])]
+    changed.sort(key=lambda r: r[0])              # every writer takes the rows in the same order
     new_text = [r for r in changed if r[0] not in have or have[r[0]][0] != r[9]]
     moved = set()
     if any(r[0] in have for r in new_text):
@@ -3456,15 +3474,19 @@ def cmd_embed(args):
         else:
             ex.shutdown(wait=True)
         wrote = len(results)
-        if results:                                   # bulk write: psycopg3 pipelines executemany,
-            cur.executemany(                          # ~one round-trip vs 2000 (the real bottleneck)
+        results.sort(key=lambda r: r[0])              # every writer takes the rows in the same order
+
+        def write():
+            if not results:
+                return
+            cur.executemany(                # psycopg pipelines it: about one round trip, not 500
                 # Only while the text is still the one embedded: a reread may have changed it since.
                 "UPDATE chunks SET embedding=%s::vector WHERE id=%s AND content_hash=%s",
                 [(_vec(emb), cid, hashes[cid]) for cid, emb in results])
             cur.executemany(
                 "DELETE FROM embed_stale s USING chunks c WHERE s.id=%s AND c.id=s.id AND c.content_hash=%s",
                 [(cid, hashes[cid]) for cid, _ in results])
-        conn.commit()
+        _written(conn, write)
         done += wrote
         if wrote:
             idle_rounds = 0

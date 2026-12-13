@@ -517,6 +517,35 @@ class WritingAndEmbeddingPieces(unittest.TestCase):
         self.assertEqual(self.stale(), ["doc:x#1"])
 
 
+class AWriteStoppedByAnotherWriter(unittest.TestCase):
+    def setUp(self):
+        self.conn = mock.Mock()
+        self.calls = []
+
+    def run_with(self, *errors):
+        from psycopg import errors as pg
+        queue = [getattr(pg, e)() if e else None for e in errors]
+
+        def work():
+            self.calls.append(1)
+            e = queue.pop(0)
+            if e:
+                raise e
+            return "written"
+        with mock.patch.object(m.time, "sleep"):
+            return m._written(self.conn, work)
+
+    def test_a_deadlock_is_rolled_back_and_the_batch_done_again(self):
+        self.assertEqual(self.run_with("DeadlockDetected", "DeadlockDetected", None), "written")
+        self.assertEqual((len(self.calls), self.conn.rollback.call_count, self.conn.commit.call_count), (3, 2, 1))
+
+    def test_any_other_error_stops_the_run(self):
+        from psycopg import errors as pg
+        with self.assertRaises(pg.UniqueViolation):
+            self.run_with("UniqueViolation")
+        self.conn.commit.assert_not_called()
+
+
 class BatchesHoldWholeSources(unittest.TestCase):
     def test_a_batch_ends_with_its_source_unless_the_source_is_huge(self):
         rows = [(f"{s}#{i}", "doc", s) for s, n in (("a", 400), ("b", 300), ("c", 10), ("d", 9000)) for i in range(n)]
