@@ -138,7 +138,7 @@ class WordIndex(unittest.TestCase):
         self.assertIsNone(wi.why_not(self.path, now=time.time() + wi.BEHIND_MAX + 60), "a repaired copy is not behind")
         err = io.StringIO()
         with mock.patch.object(wi, "why_not", return_value="behind for 4.0 hours"), contextlib.redirect_stderr(err):
-            self.assertFalse(m._local_word_layers("ett", ["doc"], None, None, {}))
+            self.assertEqual(m._local_word_rows("ett", [(["doc"], None, None)]), [None])
         self.assertIn("Postgres answers", err.getvalue())
 
     def test_a_copy_of_an_older_form_is_rebuilt_never_read(self):
@@ -155,11 +155,35 @@ class WordIndex(unittest.TestCase):
         wi.sync(FakePostgres([row("a", "kylskåp och frys"), row("b", "kylskåpet läcker"), row("c", "frys")]), self.path)
         results = {}
         with mock.patch.object(wi, "PATH", self.path):
-            self.assertTrue(m._local_word_layers("kylskåp frys", ["doc"], None, None, results))
+            m._merge_word_rows(results, m._local_word_rows("kylskåp frys", [(["doc"], None, None)])[0])
         self.assertEqual(set(results), {"a", "b", "c"})
         best = max(results, key=lambda i: results[i]["kw_rrf"])
         self.assertEqual(best, "a")
         self.assertIsNone(results["a"]["r"][4], "the passage is fetched afterwards, for the hits that are shown")
+
+    def test_several_scopes_in_one_pass_give_what_each_gives_alone(self):
+        rows = [row(f"doc:{i}", f"protokoll {i} " + "fyllnad " * (i % 9)) for i in range(400)]
+        rows += [row(f"s:{i}", f"protokoll {i} " + "ord " * (i % 7), kind="session", project="q") for i in range(400)]
+        rows += [row("r:1", "protokoll " + "lång utfyllnad " * 60, kind="ruby")]          # the worst match of all
+        wi.sync(FakePostgres(rows), self.path)
+        sets = [(None, None, ["session"]), (["doc"], None, None), (None, ["q"], None), (["ruby"], None, None)]
+        for one_pass in (3000, 100):        # 100: the single Ruby row lies outside the pass and is asked for alone
+            with mock.patch.object(wi, "ONE_PASS", one_pass):
+                many = wi.search_many(["protokoll"], False, 50, sets, path=self.path)
+            for (scope, projects, exclude), got in zip(sets, many):
+                alone = wi.search(["protokoll"], False, 50, scope, projects, exclude, path=self.path)
+                self.assertEqual({r[0] for r in got} if len(got) < 50 else len(got), {r[0] for r in alone} if len(alone) < 50 else 50)
+            self.assertEqual([r[0] for r in many[3]], ["r:1"])
+
+    def test_the_word_search_stops_at_its_deadline(self):
+        wi.sync(FakePostgres([row(f"doc:{i}", "protokoll från mötet") for i in range(5000)]), self.path)
+        with self.assertRaises(sqlite3.OperationalError), mock.patch.object(wi, "_hold_to", lambda db, d: db.set_progress_handler(lambda: time.monotonic() > d, 100)):
+            wi.search(["protokoll"], False, 50, path=self.path, deadline=time.monotonic() - 1)
+        err = io.StringIO()
+        with mock.patch.object(wi, "why_not", return_value=None), contextlib.redirect_stderr(err), \
+                mock.patch.object(wi, "search_many", side_effect=sqlite3.OperationalError("interrupted")):
+            self.assertEqual(m._local_word_rows("ett", [(["doc"], None, None)], deadline=1.0), [([], [])])
+        self.assertIn("out of time", err.getvalue())
 
     def test_the_live_copy_finds_what_the_corpus_holds(self):
         """Against the real index, where there is one: Swedish and English, and fast."""
@@ -170,6 +194,78 @@ class WordIndex(unittest.TestCase):
             started = time.time()
             self.assertGreater(len(wi.search(terms, True, 20, path=live)), 0, terms)
             self.assertLess(time.time() - started, 3.0)
+
+
+class SeveralScopesAtOnce(unittest.TestCase):
+    """`--also`: what the searches share is done once, and what waits for another machine does not wait in line."""
+
+    def run_many(self, sets, embed=0.0, words=0.0, sql=0.0, **kw):
+        log = []
+
+        class Cur:
+            def execute(self, statement, params=None):
+                self.vector = "ORDER BY embedding" in statement
+                if self.vector:
+                    time.sleep(sql)
+                    log.append("vector")
+
+            def fetchall(self):
+                return [("doc:x#0", "doc", "p", "T", None, "", 0.9, "")] if self.vector else []
+
+        class Conn:
+            def cursor(self): return Cur()
+            def close(self): pass
+
+        def vector(texts, for_query=False, within=None):
+            log.append("embed")
+            time.sleep(embed)
+            return [[0.0] * m.EMBED_DIM]
+
+        def rows(q, asked, deadline=None):
+            log.append("words")
+            time.sleep(words)
+            return [([], [("doc:y#0", "doc", "p", "Y", "", "")]) for _ in asked]
+        with mock.patch.object(m, "load_conn", Conn), mock.patch.object(m, "_embed_batch", vector), \
+                mock.patch.object(m, "_local_word_rows", rows):
+            started = time.monotonic()
+            out = m.search_many("en fråga", sets, **kw)
+        return out, log, time.monotonic() - started
+
+    def test_the_question_is_embedded_and_its_words_ranked_once(self):
+        out, log, _ = self.run_many([(None, None, ["email"]), (["doc"], None, None), (["doc"], ["deliberus"], None)])
+        self.assertEqual((log.count("embed"), log.count("words"), log.count("vector")), (1, 1, 3))
+        self.assertEqual([{x["r"][0] for x in hits} for hits in out], [{"doc:x#0", "doc:y#0"}] * 3)
+
+    def test_the_parts_run_beside_each_other(self):
+        _, _, took = self.run_many([(None, None, ["email"]), (["doc"], None, None)], embed=0.3, words=0.5, sql=0.2)
+        self.assertLess(took, 0.8, "0.5 beside 0.3 + 0.2; one after the other is 1.2 for a single scope")
+
+    def test_a_caller_with_its_own_connection_gets_the_same_answer(self):
+        class Conn:
+            closed = False
+            def cursor(self):
+                return mock.Mock(fetchall=lambda: [])
+            def close(self):
+                self.closed = True
+        conn = Conn()
+        out, _, _ = self.run_many([(["doc"], None, None)], conn=conn)
+        self.assertEqual([x["r"][0] for x in out[0]], ["doc:y#0"])
+        self.assertFalse(conn.closed)
+
+    def test_each_hit_says_which_search_found_it(self):
+        import argparse
+        import json
+        sp = argparse.ArgumentParser()
+        m._add_search_args(sp)
+        hit = {"r": ("doc:x#0", "doc", "p", "T", "s", "", ""), "sem": 0.5, "kw": True, "text": "hela"}
+        seen = []
+        out = io.StringIO()
+        with mock.patch.object(m, "search_many", side_effect=lambda q, sets, **kw: seen.append(sets) or [[hit]] * len(sets)), \
+                contextlib.redirect_stdout(out):
+            m.cmd_search(sp.parse_args(["--also=-d", "--also=-d -P deliberus", "--within", "4", "--whole", "en fråga"]))
+        self.assertEqual(seen, [[(None, None, list(m.DEFAULT_EXCLUDED_KINDS)), (["doc"], None, None), (["doc"], ["deliberus"], None)]])
+        self.assertEqual([(json.loads(l)["set"], json.loads(l)["text"]) for l in out.getvalue().splitlines()],
+                         [(0, "hela"), (1, "hela"), (2, "hela")])
 
 
 class TheTimeBudget(unittest.TestCase):

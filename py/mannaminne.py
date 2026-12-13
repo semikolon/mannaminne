@@ -3771,34 +3771,50 @@ def _timed(cur, sql: str, params: list, deadline=None):
 ANY_WORD_WEIGHT = _env_float("MANNAMINNE_ANY_WORD_WEIGHT", 1.4, min_value=0.0)
 
 
-def _local_word_layers(q: str, scope, projects, exclude, results) -> bool:
-    """The all-words and any-word layers from the index on this machine (word_index.py). False when that
-    index cannot answer, and the caller uses Postgres."""
+def _local_word_rows(q: str, sets, deadline=None):
+    """For each (scope, projects, exclude): its (all-words rows, any-word rows) from the index on this machine
+    (word_index.py), or None where that index cannot answer and the caller uses Postgres. The words are ranked
+    once for all the sets. Out of time is an empty answer: Postgres would not be quicker."""
     import word_index
-    if not word_index.covers(scope, exclude):
-        return False
+    here = [i for i, (scope, _, exclude) in enumerate(sets) if word_index.covers(scope, exclude)]
+    out = [None] * len(sets)
+    if not here:
+        return out
     why = word_index.why_not()
     if why:
         print(f"(word index on this machine not used: {why}; Postgres answers, slower and capped)", file=sys.stderr)
-        return False
-    kw = dict(scope=scope, projects=projects, exclude=exclude, limit=SEARCH_KEYWORD_LIMIT)
+        return out
+    kw = dict(limit=SEARCH_KEYWORD_LIMIT, sets=[sets[i] for i in here], deadline=deadline)
     try:
-        every = word_index.search(list(dict.fromkeys(_TERM_RE.findall(q.lower()))), True, **kw)
-        some = word_index.search(_soft_terms(q), False,
-                                 prefix_from=SOFT_PREFIX_MIN_CHARS if SOFT_PREFIX else 0, **kw)
+        with concurrent.futures.ThreadPoolExecutor(1) as beside:
+            every = beside.submit(word_index.search_many, list(dict.fromkeys(_TERM_RE.findall(q.lower()))), True, **kw)
+            some = word_index.search_many(_soft_terms(q), False,
+                                          prefix_from=SOFT_PREFIX_MIN_CHARS if SOFT_PREFIX else 0, **kw)
+            every = every.result()
     except Exception as e:
+        if deadline is not None and "interrupted" in str(e):
+            print("(words skipped: out of time)", file=sys.stderr)
+            return [([], []) if i in here else None for i in range(len(sets))]
         print(f"(word index on this machine failed: {e}; Postgres answers)", file=sys.stderr)
-        return False
+        return out
+    for i, pair in zip(here, zip(every, some)):
+        out[i] = pair
+    return out
+
+
+def _merge_word_rows(results, pair):
+    every, some = pair
     for rows, weight in ((every, 1.6), (some, ANY_WORD_WEIGHT)):
         for rank, (rid, kind, project, title, created, updated) in enumerate(rows, 1):
             _add_keyword_result(results, (rid, kind, project, title, None, created, 0.0, updated), rank, weight=weight)
-    return True
 
 
-def _keyword_results(cur, q: str, where_scope: str, params_scope: list, deadline=None, results=None, local=None):
-    """`local`: the search's (scope, projects, exclude), when the index on this machine may answer."""
+def _keyword_results(cur, q: str, where_scope: str, params_scope: list, deadline=None, results=None, words=None):
+    """`words`: what the index on this machine found (_local_word_rows), or None when Postgres is to find the words."""
     results = {} if results is None else results
-    done = local is not None and _local_word_layers(q, *local, results)
+    done = words is not None
+    if done:
+        _merge_word_rows(results, words)
     try:
         _keyword_layers(cur, q, where_scope, params_scope, deadline, results, phrase_only=done)
     except _OutOfTime:
@@ -3883,14 +3899,19 @@ def _fill_snippets(cur, q: str, ranked):
             x["r"] = x["r"][:4] + (found.get(x["r"][0], ""),) + x["r"][5:]
 
 
-def _semantic_results(cur, q: str, where_scope: str, params_scope: list, results: dict, deadline=None):
+def _question_vector(q: str, deadline=None):
+    """The question as a vector, in the form Postgres reads."""
+    left = _left(deadline)
+    # At most half the budget waits for the embedder: it has one slot, and the nightly fill can be in it.
+    return _vec(_embed_batch([_embed_query_text(q)], for_query=True,
+                             within=None if left is None else max(0.3, left / 2))[0])
+
+
+def _semantic_results(cur, q: str, where_scope: str, params_scope: list, results: dict, deadline=None, vector=None):
     """The passages nearest in meaning, merged into `results`. Never breaks a search: no embedder, or no
-    time left, and the keyword layer stands alone."""
+    time left, and the keyword layer stands alone. `vector`: a call that returns the question's vector."""
     try:
-        left = _left(deadline)
-        # At most half the budget waits for the embedder: it has one slot, and the nightly fill can be in it.
-        qe = _vec(_embed_batch([_embed_query_text(q)], for_query=True,
-                               within=None if left is None else max(0.3, left / 2))[0])
+        qe = vector() if vector else _question_vector(q, deadline)
         try:
             cur.execute(f"SET LOCAL hnsw.ef_search = {HNSW_EF_SEARCH}")
             # A scoped search filters the HNSW candidates AFTER the index walk, so
@@ -3927,10 +3948,34 @@ def _semantic_results(cur, q: str, where_scope: str, params_scope: list, results
 
 
 def search_results(q: str, scope=None, projects=None, keyword=False, limit=12, conn=None,
-                   exclude=None, within=None):
+                   exclude=None, within=None, whole=False):
     """`within`: a time budget in seconds. The search returns what it has found when the budget is spent,
     instead of the caller killing it and getting nothing."""
+    return search_many(q, [(scope, projects, exclude)], keyword=keyword, limit=limit, conn=conn, within=within,
+                       whole=whole)[0]
+
+
+def search_many(q: str, sets, keyword=False, limit=12, conn=None, within=None, whole=False):
+    """One question searched in several scopes at once: `sets` is [(scope, projects, exclude), ...], the answer one
+    ranked list for each. `whole` gives every hit its chunk's text as x["text"].
+
+    What the scopes share is done once (the question's vector, the ranking of its words), and what waits for
+    another machine runs beside what works on this one. Before (2026-12-13) a caller with two scopes started two
+    programs: the embedder has one slot, so the second question waited for the first, and the words of the question
+    were ranked twice, after the vectors and not beside them."""
     deadline = None if within is None else time.monotonic() + within
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2 + len(sets)) as pool:
+        vector = None if keyword else pool.submit(_question_vector, q, deadline)
+        words = pool.submit(_local_word_rows, q, sets, deadline)
+        if conn is not None:                # the caller's connection: one scope after another
+            return [_search_one(q, one, i, vector, words, limit, conn, deadline, whole) for i, one in enumerate(sets)]
+        runs = [pool.submit(_search_one, q, one, i, vector, words, limit, None, deadline, whole)
+                for i, one in enumerate(sets)]
+        return [r.result() for r in runs]
+
+
+def _search_one(q, one, index, vector, words, limit, conn, deadline, whole):
+    scope, projects, exclude = one
     owned = conn is None
     conn = conn or load_conn()
     cur = conn.cursor()
@@ -3955,18 +4000,14 @@ def search_results(q: str, scope=None, projects=None, keyword=False, limit=12, c
         where_parts.append(" AND project = ANY(%s)")
         params_scope.append(projects)
     where_scope = "".join(where_parts)
-    # Two layers. Keyword: no GPU; exact phrase only for short queries, since the FTS layers serve long
-    # natural-language ones better. Semantic: when embeddings exist and the embedder answers. Without a
-    # budget the keyword layer runs first; with one, the semantic layer does, because it answers in about
-    # the same time whatever the question's length while the keyword layer runs one query for each word.
-    local = (scope, projects, exclude)
-    if deadline is not None and not keyword:
-        results = _semantic_results(cur, q, where_scope, params_scope, {}, deadline)
-        _keyword_results(cur, q, where_scope, params_scope, deadline, results, local=local)
-    else:
-        results = _keyword_results(cur, q, where_scope, params_scope, deadline, local=local)
-        if not keyword:
-            _semantic_results(cur, q, where_scope, params_scope, results)
+    # Two layers. Semantic: when embeddings exist and the embedder answers. Keyword: no GPU; exact phrase only for
+    # short queries, since the FTS layers serve long natural-language ones better. The semantic layer goes first on
+    # this connection, because it answers in about the same time whatever the question's length while the keyword
+    # layer, where Postgres has to find the words, runs one query for each word.
+    results = {}
+    if vector is not None:
+        _semantic_results(cur, q, where_scope, params_scope, results, deadline, vector=vector.result)
+    _keyword_results(cur, q, where_scope, params_scope, deadline, results, words=words.result()[index])
     hashes = {}
     if results:
         try:
@@ -3978,6 +4019,15 @@ def search_results(q: str, scope=None, projects=None, keyword=False, limit=12, c
     ranked = _fuse_ranked(results, limit, hashes)
     _show_source_dates(cur, ranked)
     _fill_snippets(cur, q, ranked)
+    if whole:
+        ids = [x["r"][0] for x in ranked]
+        try:
+            texts = _whole_texts(cur, ids)
+        except Exception:
+            conn.rollback()                 # a query that failed above left the transaction unusable
+            texts = _whole_texts(cur, ids)
+        for x in ranked:
+            x["text"] = texts.get(x["r"][0], "")
     if owned:
         conn.close()
     return ranked
@@ -4026,17 +4076,12 @@ def _coverage_notice(rows=None, error=None, late=False):
     return ("mannaminne: search by meaning is PARTIAL here. Chunks with no embedding yet: " + " · ".join(parts)
             + ". Those can be found by shared words only, and the newest notes are the likeliest to be among them.")
 
-def _whole_texts(ids):
+def _whole_texts(cur, ids):
     """The whole chunk text for each hit id, one query (`--whole`)."""
     if not ids:
         return {}
-    conn = load_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, text FROM chunks WHERE id = ANY(%s)", [list(ids)])
-            return {i: t for i, t in cur.fetchall()}
-    finally:
-        conn.close()
+    cur.execute("SELECT id, text FROM chunks WHERE id = ANY(%s)", [list(ids)])
+    return dict(cur.fetchall())
 
 
 def cmd_search(args):
@@ -4045,6 +4090,8 @@ def cmd_search(args):
     exclude = _exclude(args, scope)
     projects = _project_scope(args)
     within = getattr(args, "within", None)
+    whole = getattr(args, "whole", False)
+    also = [_also_scope(a) for a in getattr(args, "also", None) or []]
     cover, counter = {}, None
     if not args.keyword and within is None:
         import threading
@@ -4056,24 +4103,34 @@ def cmd_search(args):
                 cover["error"] = str(e)[:120]
         counter = threading.Thread(target=_count, daemon=True)
         counter.start()
-    ranked = search_results(q, scope=scope, projects=projects,
-                            keyword=args.keyword, limit=args.limit, exclude=exclude, within=within)
+    if also:
+        lists = search_many(q, [(scope, projects, exclude), *also], keyword=args.keyword, limit=args.limit,
+                            within=within, whole=whole)
+    else:
+        lists = [search_results(q, scope=scope, projects=projects, keyword=args.keyword, limit=args.limit,
+                                exclude=exclude, within=within, whole=whole)]
     if counter:
         counter.join(timeout=2.5)
         note = _coverage_notice(cover.get("rows"), cover.get("error"), late=counter.is_alive())
         if note:
             print(note, file=sys.stderr)
-    if not getattr(args, "pretty", False):
+    for n, ranked in enumerate(lists):
+        _print_hits(ranked, pretty=getattr(args, "pretty", False), whole=whole, number=n if also else None)
+
+
+def _print_hits(ranked, pretty, whole, number):
+    """One search's hits. `number`: which of several searches they belong to (`--also`), as the field `set`."""
+    if not pretty:
         # DEFAULT: JSONL — one JSON object per hit. date / source / score are
         # FIELDS, not a droppable prose header line, so a consuming agent that
         # filters the results cannot accidentally strip recency/source/relevance
         # (the 2026-07 miss that motivated making JSON the default). No results
         # → zero lines (exit 0). --pretty restores the coloured human prose.
-        whole = _whole_texts([x["r"][0] for x in ranked]) if getattr(args, "whole", False) else {}
         for i, x in enumerate(ranked, 1):
             r = x["r"]
             print(json.dumps({
-                **({"text": whole.get(r[0], "")} if whole or getattr(args, "whole", False) else {}),
+                **({} if number is None else {"set": number}),
+                **({"text": x.get("text", "")} if whole else {}),
                 "rank": i,
                 "source": r[1],
                 "created": r[5] or None,
@@ -4286,6 +4343,15 @@ def _project_scope(args):
     proj = getattr(args, "project", None)
     return [p for p in proj if p] if proj else None
 
+def _also_scope(flags: str):
+    """The (scope, projects, exclude) that a string of scope flags names, as after `--also`."""
+    import shlex
+    sp = argparse.ArgumentParser(prog="mannaminne --also")
+    _add_search_args(sp)
+    a = sp.parse_args(shlex.split(flags))
+    scope = _scope(a)
+    return scope, _project_scope(a), _exclude(a, scope)
+
 def _add_search_args(sp):
     sp.add_argument("query", nargs="*")
     sp.add_argument("-k", "--keyword", action="store_true")
@@ -4326,6 +4392,10 @@ def _add_search_args(sp):
                          "(from 2026-01-16)")
     sp.add_argument("-P", "--project", "--repo", nargs="*",
                     help="restrict to project/repo(s), e.g. --project brf-auto")
+    sp.add_argument("--also", action="append", metavar="FLAGS",
+                    help="search the same question in one more scope at the same time, e.g. --also=-d or "
+                         "--also='-d -P deliberus'; may be repeated. Each hit then says which search found it in the "
+                         "field `set` (0 is the main one). Costs little more than one search.")
     sp.add_argument("--within", type=float, default=None, metavar="SECONDS",
                     help="return what is found within this many seconds, meaning first, then the longest words; "
                          "no embedding-coverage notice (for hooks, which someone waits for)")

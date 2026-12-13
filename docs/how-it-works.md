@@ -186,3 +186,14 @@ often read from disk, and the same query could take one second or nine. Measured
   2.6 s on average and the main set from 4.9 s to 3.4 s. Building the vector index inside the
   container needs `max_parallel_maintenance_workers = 0`, because Docker's default 64 MB of shared
   memory is too small for a parallel build.
+- **Several scopes in one search (2026-12-13).** A hook that searches on every message asked the same
+  question in two or three scopes, one program for each. The embedder takes one question at a time, so
+  the second waited for the first, and the words were ranked again for every scope, after the vectors.
+  `--also` asks all the scopes in one program: one vector, one ranking of the words dealt out to the
+  scopes, and what waits for the server runs beside what works on this machine. Two scopes went from
+  2.2 s to 0.6 s at the median (30 questions asked both ways; the hits differed no more than the old
+  search's own differ when it is asked twice), and a plain search gained from the same order of work.
+- **Rank in the word table, then look the rows up.** Joining every match to its row before sorting cost
+  more than the ranking: 0.42 s against 0.19 for a question with 200,000 matches. SQLite's own
+  `ORDER BY rank` sorts every match and took 0.32; ordering by the `bm25` function with a limit keeps
+  only the best ones.

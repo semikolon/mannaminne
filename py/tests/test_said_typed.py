@@ -172,6 +172,7 @@ class Isolated(unittest.TestCase):
             mock.patch.object(m, "_FINGERPRINT_FILE", str(self.tmp / "state" / "fp.json")),
             mock.patch.object(m, "_FILE_FP_DIR", str(self.tmp / "state" / "fps")),
             mock.patch.object(m, "_FYR_FOLDER", "-Users-someone--fyr"),
+            mock.patch.object(m, "_cursor_export_paths", return_value=[]),     # real chats, whenever the archive disk is in
         ]
         for p in self.patches:
             p.start()

@@ -173,22 +173,68 @@ def _filter(scope, projects, exclude):
     return "".join(where), params
 
 
+#: How many of the best matches one shared pass looks at before it deals them out to several searches.
+ONE_PASS = 3000
+
+
+def _expr(terms, every, prefix_from) -> str:
+    return (" AND " if every else " OR ").join(
+        f'"{t}"*' if prefix_from and len(t) >= prefix_from else f'"{t}"' for t in terms)
+
+
+def _hold_to(db: sqlite3.Connection, deadline: float | None) -> None:
+    """Past `deadline` (time.monotonic) the query under way ends with an sqlite3.OperationalError, *interrupted*."""
+    if deadline is not None:
+        db.set_progress_handler(lambda: time.monotonic() > deadline, 20000)
+
+
 def search(terms: list[str], every: bool, limit: int, scope=None, projects=None, exclude=None,
-           prefix_from: int = 0, path: Path | None = None) -> list[tuple]:
+           prefix_from: int = 0, path: Path | None = None, deadline: float | None = None) -> list[tuple]:
     """(id, kind, project, title, created, updated) of the best matches, best first, every match ranked.
 
     `every`: a chunk must hold all the terms; otherwise any of them. `prefix_from`: a term at least this
     long also matches words it begins (Swedish builds words by joining them); 0 means whole words only."""
     if not terms:
         return []
-    expr = (" AND " if every else " OR ").join(
-        f'"{t}"*' if prefix_from and len(t) >= prefix_from else f'"{t}"' for t in terms)
     where, params = _filter(scope, projects, exclude)
     db = _open(path or PATH)
+    _hold_to(db, deadline)
     try:
         return db.execute(
             f"SELECT c.id,c.kind,c.project,c.title,c.created,c.updated FROM w JOIN c ON c.n=w.rowid "
             f"WHERE w MATCH ?{where} ORDER BY bm25(w,?,1.0) LIMIT ?",
-            [expr, *params, TITLE_WEIGHT, limit]).fetchall()
+            [_expr(terms, every, prefix_from), *params, TITLE_WEIGHT, limit]).fetchall()
     finally:
         db.close()
+
+
+def search_many(terms: list[str], every: bool, limit: int, sets: list[tuple], prefix_from: int = 0,
+                path: Path | None = None, deadline: float | None = None) -> list[list[tuple]]:
+    """`search` for several (scope, projects, exclude) at once: the words are ranked one time and the best ONE_PASS
+    matches dealt out. A narrow search that gets too few of them that way is asked on its own.
+
+    The pass reads the word table alone and looks up the rows it kept afterwards. Joining every match to its row first,
+    as `search` must when the scope is narrow, is what took the time: 0.42 s against 0.19 for a question of his with
+    200,000 matches, and SQLite's own `ORDER BY rank` took 0.32 (30 questions, the same order in all, 2026-12-13)."""
+    def alone(one):
+        return search(terms, every, limit, *one, prefix_from=prefix_from, path=path, deadline=deadline)
+    if not terms:
+        return [[] for _ in sets]
+    if len(sets) == 1 and (sets[0][0] or sets[0][1]):
+        return [alone(sets[0])]
+    db = _open(path or PATH)
+    _hold_to(db, deadline)
+    try:
+        top = [n for (n,) in db.execute("SELECT rowid FROM w WHERE w MATCH ? ORDER BY bm25(w,?,1.0) LIMIT ?",
+                                        [_expr(terms, every, prefix_from), TITLE_WEIGHT, ONE_PASS])]
+        rows = {r[0]: r[1:] for r in db.execute(
+            f"SELECT n,id,kind,project,title,created,updated FROM c WHERE n IN ({','.join('?' * len(top))})", top)}
+    finally:
+        db.close()
+    best = [rows[n] for n in top if n in rows]
+    out = []
+    for scope, projects, exclude in sets:
+        kept = [r for r in best if (not scope or r[1] in scope) and (not exclude or r[1] not in exclude)
+                and (not projects or r[2] in projects)][:limit]
+        out.append(kept if len(kept) == limit or len(top) < ONE_PASS else alone((scope, projects, exclude)))
+    return out

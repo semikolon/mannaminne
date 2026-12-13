@@ -93,6 +93,7 @@ mannaminne -A "the lease we signed in 2019"                # everything, mail in
 mannaminne -d "chunk size for code"                        # documents only
 mannaminne -c -g "retry logic" -P myrepo                   # code and commits in one repository
 mannaminne -k "an exact phrase"                            # keyword layers only, no GPU
+mannaminne "retry logic" --also=-d --also="-c -P myrepo"   # the same question in three scopes at once
 mannaminne beside < text.json                              # documents beside a whole text, statement by statement
 mannaminne stats                                           # size and embedding coverage
 mannaminne eval                                            # recall, MRR and latency on a query set
