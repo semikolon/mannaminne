@@ -104,8 +104,8 @@ _EMBED_URL_CACHE = None
 
 # --- DB ---------------------------------------------------------------------
 
-def load_conn():
-    """Connection from ~/.config/mannaminne/db.env, with the environment taking
+def load_conn(within=None):
+    """`within`: seconds to wait for the server (the driver takes 2 for the least). Connection from ~/.config/mannaminne/db.env, with the environment taking
     precedence for each key. The override exists so a run can be pointed at a
     scratch database (MANNAMINNE_PG_DB=mannaminne_probe …) without editing the
     live config — which is how the per-file incremental ingest was verified
@@ -124,7 +124,7 @@ def load_conn():
     return psycopg.connect(
         host=env["MANNAMINNE_PG_HOST"], port=env["MANNAMINNE_PG_PORT"],
         dbname=env["MANNAMINNE_PG_DB"], user=env["MANNAMINNE_PG_USER"],
-        password=env["MANNAMINNE_PG_PASSWORD"], connect_timeout=10,
+        password=env["MANNAMINNE_PG_PASSWORD"], connect_timeout=10 if within is None else max(2, math.ceil(within)),
     )
 
 # --- helpers ----------------------------------------------------------------
@@ -3101,7 +3101,9 @@ def _z4_clear_cooldown():
         pass
 
 def _embed_batch(texts, for_query=False, within=None):
+    """`within`: seconds for all the addresses together, not for each."""
     global _EMBED_URL_CACHE
+    until = None if within is None else time.monotonic() + within
     errors = []
     ctx_exc = None
     if EXPLICIT_EMBED_URL:
@@ -3129,8 +3131,11 @@ def _embed_batch(texts, for_query=False, within=None):
                 timeout = EMBED_TIMEOUT
             else:
                 timeout = EMBED_PROBE_TIMEOUT
-            if within is not None:
-                timeout = min(timeout, within)
+            if until is not None:
+                timeout = min(timeout, until - time.monotonic())
+                if timeout <= 0.02:
+                    errors.append(f"{url}: no time left")
+                    break
             out = _post_embed(url, texts, timeout)
             _EMBED_URL_CACHE = url
             if url == Z4_EMBED_URL:
@@ -3974,10 +3979,44 @@ def search_many(q: str, sets, keyword=False, limit=12, conn=None, within=None, w
         return [r.result() for r in runs]
 
 
+#: Seconds past its budget that a search may spend on showing what it found: a hit without its passage helps little.
+LAST_STEPS = 1.0
+
+
+def _last_step(cur, deadline, what, run):
+    """One of the small queries after the ranking. It never costs the hits: on a failure, or when a budgeted search has
+    no time left for it, they are shown without what it would have added."""
+    try:
+        cur.execute("SAVEPOINT last_step")
+        if deadline is not None:
+            cur.execute("SELECT set_config('statement_timeout', %s, true)",
+                        [str(max(50, int((_left(deadline) + LAST_STEPS) * 1000)))])
+        out = run()
+        cur.execute("RELEASE SAVEPOINT last_step")
+        return out
+    except Exception as e:
+        print(f"({what} skipped: {str(e).splitlines()[0] if str(e) else type(e).__name__})", file=sys.stderr)
+        try:
+            cur.execute("ROLLBACK TO SAVEPOINT last_step")
+        except Exception:
+            pass
+        return None
+
+
 def _search_one(q, one, index, vector, words, limit, conn, deadline, whole):
     scope, projects, exclude = one
     owned = conn is None
-    conn = conn or load_conn()
+    try:
+        conn = conn or load_conn(_left(deadline))
+    except Exception as e:
+        found = words.result()[index] if deadline is not None else None
+        if found is None:
+            raise
+        # Someone is waiting, the server does not answer, and the words are on this machine.
+        print(f"(meaning and passages skipped, words alone: {e})", file=sys.stderr)
+        results = {}
+        _merge_word_rows(results, found)
+        return _fuse_ranked(results, limit)
     cur = conn.cursor()
     try:
         cur.execute(f"SET LOCAL work_mem = '{SEARCH_WORK_MEM}'")
@@ -4008,24 +4047,16 @@ def _search_one(q, one, index, vector, words, limit, conn, deadline, whole):
     if vector is not None:
         _semantic_results(cur, q, where_scope, params_scope, results, deadline, vector=vector.result)
     _keyword_results(cur, q, where_scope, params_scope, deadline, results, words=words.result()[index])
-    hashes = {}
-    if results:
-        try:
-            cur.execute("SELECT id, content_hash FROM chunks WHERE id = ANY(%s) "
-                        "AND source_kind <> ALL(%s)", [list(results), ["code", "git_commit"]])
-            hashes = dict(cur.fetchall())
-        except Exception as e:
-            print(f"(duplicate check skipped: {e})", file=sys.stderr)
-    ranked = _fuse_ranked(results, limit, hashes)
-    _show_source_dates(cur, ranked)
-    _fill_snippets(cur, q, ranked)
+    def hashes_of(ids):
+        cur.execute("SELECT id, content_hash FROM chunks WHERE id = ANY(%s) "
+                    "AND source_kind <> ALL(%s)", [ids, ["code", "git_commit"]])
+        return dict(cur.fetchall())
+    hashes = _last_step(cur, deadline, "duplicate check", lambda: hashes_of(list(results))) if results else {}
+    ranked = _fuse_ranked(results, limit, hashes or {})
+    _last_step(cur, deadline, "dates", lambda: _show_source_dates(cur, ranked))
+    _last_step(cur, deadline, "snippets", lambda: _fill_snippets(cur, q, ranked))
     if whole:
-        ids = [x["r"][0] for x in ranked]
-        try:
-            texts = _whole_texts(cur, ids)
-        except Exception:
-            conn.rollback()                 # a query that failed above left the transaction unusable
-            texts = _whole_texts(cur, ids)
+        texts = _last_step(cur, deadline, "passages", lambda: _whole_texts(cur, [x["r"][0] for x in ranked])) or {}
         for x in ranked:
             x["text"] = texts.get(x["r"][0], "")
     if owned:

@@ -213,6 +213,7 @@ class SeveralScopesAtOnce(unittest.TestCase):
                 return [("doc:x#0", "doc", "p", "T", None, "", 0.9, "")] if self.vector else []
 
         class Conn:
+            def __init__(self, within=None): pass
             def cursor(self): return Cur()
             def close(self): pass
 
@@ -269,6 +270,35 @@ class SeveralScopesAtOnce(unittest.TestCase):
 
 
 class TheTimeBudget(unittest.TestCase):
+    def test_a_server_that_does_not_answer_leaves_the_words(self):
+        """On the night of 11 to 12 December 2026 the Mac and the line were strained and 17 of 95 searches gave nothing."""
+        found = [([], [("doc:y#0", "doc", "p", "Y", "", "")])]
+        err = io.StringIO()
+        with mock.patch.object(m, "load_conn", side_effect=OSError("timeout expired")) as conn, \
+                mock.patch.object(m, "_embed_batch", side_effect=OSError("no route")), \
+                mock.patch.object(m, "_local_word_rows", return_value=found), contextlib.redirect_stderr(err):
+            out = m.search_many("en fråga", [(["doc"], None, None)], within=3, whole=True)
+            with self.assertRaises(OSError):            # nobody waits: the fault is the answer
+                m.search_many("en fråga", [(["doc"], None, None)])
+        self.assertEqual([x["r"][0] for x in out[0]], ["doc:y#0"])
+        self.assertLessEqual(conn.call_args_list[0][0][0], 3)
+        self.assertIn("skipped", err.getvalue())
+
+    def test_a_passage_that_cannot_be_fetched_does_not_cost_the_hits(self):
+        class Cur:
+            def execute(self, statement, params=None):
+                self.n = getattr(self, "n", 0)
+                if "ts_headline" in statement or "SELECT id, text" in statement:
+                    raise RuntimeError("canceling statement due to statement timeout")
+            def fetchall(self): return []
+        conn = mock.Mock(cursor=Cur)
+        err = io.StringIO()
+        with mock.patch.object(m, "_embed_batch", side_effect=OSError("slow")), contextlib.redirect_stderr(err), \
+                mock.patch.object(m, "_local_word_rows", return_value=[([], [("doc:y#0", "doc", "p", "Y", "", "")])]):
+            out = m.search_many("en fråga", [(["doc"], None, None)], within=3, whole=True, conn=conn)
+        self.assertEqual([(x["r"][0], x["text"]) for x in out[0]], [("doc:y#0", "")])
+        self.assertIn("passages skipped", err.getvalue())
+
     def test_a_search_out_of_time_returns_what_it_has(self):
         results = {"a": {"r": ("a",), "kw": True}}
         out = m._keyword_results(None, "kylskåp", "", [], deadline=time.monotonic() - 1, results=results)
@@ -279,6 +309,15 @@ class TheTimeBudget(unittest.TestCase):
         with mock.patch.object(m, "_post_embed", side_effect=lambda url, texts, timeout: asked.append(timeout) or [[0.0]]):
             m._embed_batch(["fråga"], for_query=True, within=0.4)
         self.assertLessEqual(asked[0], 0.4)
+
+    def test_two_silent_embedders_share_the_time_they_are_given(self):
+        def silent(url, texts, timeout):
+            time.sleep(timeout)
+            raise OSError("timed out")
+        started = time.monotonic()
+        with mock.patch.object(m, "_post_embed", side_effect=silent), self.assertRaises(RuntimeError):
+            m._embed_batch(["fråga"], for_query=True, within=0.4)
+        self.assertLess(time.monotonic() - started, 0.6)
 
 
 if __name__ == "__main__":
