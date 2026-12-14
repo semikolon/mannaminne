@@ -84,6 +84,11 @@ change to them too:
 | `natverk`, a private register of the people the owner knows | the first chunk of every mail (its `From:`, `To:` and `Cc:` lines and date), `email_class.class`, and document chunks by `source_id` (`doc:<first folder>:<path>`) in `chunk_idx` order | its build refuses a reading that holds less than half of the last one and keeps the old one, so the break shows in `natverk --check` rather than as missing people |
 | `job-watch` | `py/inbox_assignments.py --json --check` | the daily job-ad push stops finding broker mail |
 
+A caller that asks often, such as a hook on every message, can ask a mannaminne that is already running: `py/already_up.py`
+waits on a socket, and forks a copy of itself that is the command with the arguments it was sent. It saves the start of
+Python, half the time of a short search, and more on a busy machine (1.2 s against 2.7 with 24 busy programs beside it). It
+ends by itself when nobody asks, and when its code has changed.
+
 ## Usage
 
 ```bash
