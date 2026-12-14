@@ -464,6 +464,32 @@ class SessionDiscoveryTests(unittest.TestCase):
         self.assertEqual(ada[5], "Ada Lundqvist")
         self.assertEqual(ada[7], "2024-06-13")
 
+    def test_discover_facebook_keeps_his_own_words_apart(self):
+        """A post own_words.py lists goes under the project facebook-own, whole; one that only
+        quotes an article stays under facebook; comments are his."""
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            act = os.path.join(d, "activity")
+            os.makedirs(act)
+            mine, quoted = "Seems like a scam. :(", "\"Tests confirmed that the drive produces thrust.\""
+            ts = 1464436800
+            with open(os.path.join(act, "posts.json"), "w") as f:
+                json.dump([{"timestamp": ts, "title": "shared a link.", "text": mine},
+                           {"timestamp": ts, "title": "shared a quote.", "text": quoted}], f)
+            with open(os.path.join(act, "comments.json"), "w") as f:
+                json.dump([{"timestamp": ts, "title": "commented.", "text": "Haha ja"}], f)
+            with open(os.path.join(d, "own_words.json"), "w") as f:
+                json.dump({hashlib.sha1(f"posts|{ts}|{mine}".encode()).hexdigest()[:16]: 5}, f)
+            with mock.patch.dict(os.environ, {"MANNAMINNE_FACEBOOK_ACTIVITY_DIR": act}), \
+                    mock.patch.object(m, "_skip_if_unchanged"):
+                rows = list(m.discover_facebook())
+        got = {r[2]: (r[4], r[6]) for r in rows}
+        self.assertEqual({k: v[0] for k, v in got.items()},
+                         {"facebook:own_posts:2016-05-28": "facebook-own", "facebook:posts:2016-05-28": "facebook",
+                          "facebook:comments:2016-05-28": "facebook-own"})
+        self.assertIn(mine, got["facebook:own_posts:2016-05-28"][1])
+        self.assertNotIn(mine, got["facebook:posts:2016-05-28"][1])
+
     def test_discover_facebook_one_source_per_kind_and_day(self):
         # His own posts and comment, copied from the 2026 download's activity files.
         import tempfile

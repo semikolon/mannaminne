@@ -352,11 +352,18 @@ def discover_facebook():
     activity/<kind>.json by messenger-archive/convert_html_export.py). One source per kind
     and day, each item as what it was ("commented on X's post.") and its text. Added
     2026-11-02 at his word: "Vad som helst som kan berika mannaminne för personligt bruk
-    borde integreras." """
+    borde integreras."
+
+    Most of his posts only quote the article they share. own_words.json, written beside the
+    folder by messenger-archive/own_words.py, lists the posts that hold words of his own: those
+    go, whole, into sources of their own under the project facebook-own, and so do his comments,
+    so `--facebook -P facebook-own` searches what he wrote himself."""
     base = os.environ.get("MANNAMINNE_FACEBOOK_ACTIVITY_DIR") or os.path.join(
         HOME, "Projects/messenger-archive/export_2026-11/activity")
     files = sorted(glob.glob(os.path.join(base, "*.json")))
-    _skip_if_unchanged("facebook", files)
+    own_file = os.path.join(os.path.dirname(base), "own_words.json")
+    own = json.load(open(own_file)) if os.path.exists(own_file) else {}
+    _skip_if_unchanged("facebook", files + ([own_file] if own else []))
     for f in files:
         kind = Path(f).stem
         try:
@@ -367,15 +374,19 @@ def discover_facebook():
         for it in items:
             ts = it.get("timestamp") or 0
             day = time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else ""
-            days.setdefault(day, []).append(it)
-        for day, its in sorted(days.items()):
+            text = fix_mojibake(it.get("text") or "").strip()
+            his = bool(own) and ("comments" in kind or hashlib.sha1(
+                f"{kind}|{ts}|{text[:200]}".encode()).hexdigest()[:16] in own)     # own_words.item_key
+            days.setdefault((day, his), []).append(it)
+        for (day, his), its in sorted(days.items()):
             its.sort(key=lambda x: x.get("timestamp") or 0)
             body = "\n\n".join(f"{fix_mojibake(x.get('title') or '')}\n{fix_mojibake(x.get('text') or '')}".strip()
                                for x in its)
-            label = _FB_KIND.get(kind, kind.replace("_", " "))
+            apart = his and "comments" not in kind
+            label = _FB_KIND.get(kind, kind.replace("_", " ")) + (" in his own words" if apart else "")
             title = f"Facebook {label}, {day or 'undated'}"
-            yield from _rows("facebook", f"facebook:{kind}:{day or 'undated'}", "facebook",
-                             title, f"{title}\n\n{body}", day)
+            yield from _rows("facebook", f"facebook:{'own_' if apart else ''}{kind}:{day or 'undated'}",
+                             "facebook-own" if his else "facebook", title, f"{title}\n\n{body}", day)
 
 def discover_aichat():
     base = Path(HOME) / "Projects/ai-chat-archives"

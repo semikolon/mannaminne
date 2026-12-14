@@ -28,7 +28,7 @@ claim that something is new, was never tried, or does not exist.
 |---|---|
 | `email` | a live Gmail account, plus older mailbox archives |
 | `messenger` | Facebook Messenger history, 2007 to October 2026, from two data downloads (2023 JSON, 2026 HTML converted to the same JSON); a thread in both is read from the newer and keeps its first source id |
-| `facebook` | my own Facebook posts and comments, also in groups, 2007 on, from the 2026 download; one source per kind and day |
+| `facebook` | my own Facebook posts and comments, also in groups, 2007 on, from the 2026 download; one source per kind and day. Posts holding words of my own, and my comments, are the project `facebook-own` (`--facebook -P facebook-own`); posts that only quote an article are `facebook`. Which is which: `~/Projects/messenger-archive/own_words.py` |
 | `aichat` | ChatGPT and Claude conversation exports |
 | `note` | Simplenote |
 | `doc` | Markdown and text documents in project folders and notes |
