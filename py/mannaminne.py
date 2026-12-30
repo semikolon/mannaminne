@@ -871,6 +871,7 @@ _DOC_EXCLUDE = (
     "/warp_history_export/",  # terminal history
     "/Arduino/libraries/",  # third-party
     "/.config/mackup/",  # iCloud: a 2014 backup of vim/Brackets plugins
+    "/grading/", "/grading_exp/",  # sheets of passages copied out of other notes for a judge: they crowd out the notes
 )
 
 
@@ -1173,7 +1174,8 @@ _FILE_FP_DIR = os.path.join(os.path.dirname(_FINGERPRINT_FILE), "file-fingerprin
 #: different from a file that has not changed, so every file of the kind is read once more
 #: (2026-12-11, `session` and `said`: messages sent while the assistant worked, his reply messages,
 #: quotes and Fyr's own prompts; without it the per-file skip would never revisit those files).
-_READER_VERSION = {"session": 3, "said": 2}   # session 3: cut whole (MAX_SESSION_CHUNKS)
+#: session 4 and said 3 (2026-12-31): a program's run started from inside the desktop app (_by_a_program)
+_READER_VERSION = {"session": 4, "said": 3}   # session 3: cut whole (MAX_SESSION_CHUNKS)
 _PENDING_FILE_FPS: dict = {}
 #: Sources a partial run read whole (2026-12-11): their rows not emitted this run are pruned even
 #: though the kind as a whole is not, so a session read again with fewer messages of his does not
@@ -1347,7 +1349,13 @@ def discover_sessions():
             except Exception:
                 continue
             with fh:
-                parts, created = _session_parts(_json_lines(fh))
+                lines = list(_json_lines(fh))
+            if _is_programs_run(lines):
+                # Claimed and given no rows, so what an earlier reader kept of it is pruned.
+                seen_sids.add(sid)
+                _READ_SOURCES.setdefault("session", set()).add(f"session:{sid}")
+                continue
+            parts, created = _session_parts(lines)
             if not parts:
                 # Claimed only when it holds messages: a live file with nothing but a title line
                 # (the desktop app renaming a moved session) must not hide the archive's copy.
@@ -1556,6 +1564,23 @@ def _unwrap_typed(s):
     return s.strip()
 
 
+def _by_a_program(o):
+    """A prompt a program sent. `claude -p` started by a session inside the desktop app inherits the app's
+    `entrypoint`, so the mark above misses it; its prompt says `promptSource: sdk` and names no origin, where
+    everything typed in the app says `origin: human`. In the 20 days to 31 December 2026, 2,723 such prompts
+    stood among his typed words beside 2,209 he typed, most of them copies of notes put to a judge."""
+    return (o.get("type") == "user" and o.get("promptSource") == "sdk" and not isinstance(o.get("origin"), dict)
+            and o.get("turnOrigin") in (None, "sdk"))
+
+
+def _is_programs_run(lines):
+    """Whether a transcript is a program's run and no session of his: its first prompt is a program's."""
+    for o in lines:
+        if o.get("type") == "user" and not o.get("isMeta"):
+            return _by_a_program(o)
+    return False
+
+
 def _typed_by_him(o):
     """The texts he typed in one transcript line, quotes still in; [] for a line he did not type
     (a tool's result, a skill's body, a timer's prompt, a notification, another session's message,
@@ -1572,6 +1597,8 @@ def _typed_by_him(o):
     if known and org.get("kind") != "human":
         return []
     if not known and (o.get("isMeta") or o.get("turnOrigin") in _NOT_HUMAN_TURN):
+        return []
+    if _by_a_program(o):
         return []
     msg = o.get("message") or {}
     if msg.get("role", "user") != "user":

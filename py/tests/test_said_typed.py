@@ -98,6 +98,11 @@ PROGRAM_PROMPT = {  # an agent another app starts through the Agent SDK
     "userType": "external", "entrypoint": "sdk-ts", "cwd": "/Users/someone/Projects/money",
     "sessionId": "1e316473-0000-4000-8000-000000000017", "version": "2.1.331"}
 
+RUN_FROM_THE_APP = {  # `claude -p` started by a session inside the desktop app: the app's entrypoint, no origin
+    "type": "user", "message": {"role": "user", "content": "Below: the session's previous reply to Fredrik. Answer with JSON only."},
+    "uuid": "c1f5f864-0000-4000-8000-000000000001", "timestamp": "2026-12-26T10:00:00.000Z", "promptSource": "sdk", **DESKTOP}
+TYPED_IN_THE_APP = {**RUN_FROM_THE_APP, "origin": {"kind": "human"}, "message": {"role": "user", "content": "Is this stuff still relevant?"}}
+
 OLD_COMMAND = {  # from before the origin marks
     "type": "user", "message": {"role": "user", "content":
         "<command-message>walkthrough is running…</command-message>\n<command-name>/walkthrough</command-name>\n"
@@ -222,6 +227,14 @@ class HisWordsInADesktopSession(Isolated):
         for not_his in ("task-notification", "Try again", "storage unit", "A session you started",
                         "Request interrupted", "/clear"):
             self.assertNotIn(not_his, joined)
+
+    def test_a_run_a_session_started_is_not_his_and_no_session_of_his(self):
+        self.assertEqual(m._typed_by_him(RUN_FROM_THE_APP), [])
+        self.assertEqual(m._typed_by_him(TYPED_IN_THE_APP), ["Is this stuff still relevant?"])
+        self.assertTrue(m._is_programs_run([{"type": "queue-operation"}, RUN_FROM_THE_APP]))
+        self.assertFalse(m._is_programs_run([TYPED_IN_THE_APP, RUN_FROM_THE_APP]))
+        started_by_a_session = {**RUN_FROM_THE_APP, "turnOrigin": "host_synthetic"}      # a card he pressed: a session like any other
+        self.assertFalse(m._is_programs_run([started_by_a_session]))
 
     def test_a_slash_command_keeps_the_words_typed_after_it(self):
         self.assertIn("/walkthrough everything since the last one", [r[6] for r in self.rows()])
